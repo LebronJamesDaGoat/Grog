@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: "7,37 * * * *"     # every 30 min; extra runs just queue (see concurrency)
   workflow_dispatch:
+    inputs:
+      reset:
+        description: "Archive the active paper account and start a new one at $1,000"
+        type: boolean
+        default: false
 concurrency:
   group: practice-desk
   cancel-in-progress: false      # never cut a running desk; at most one run waits in the queue
@@ -16,6 +21,9 @@ jobs:
       HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
       ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE: ${{ secrets.WEBHOOK_SECRET }}
       DESK_WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+      REVIEW_WEBHOOK_SECRET: ${{ secrets.REVIEW_WEBHOOK_SECRET }}
+      REVIEW_WEBHOOK_URL: ${{ secrets.REVIEW_WEBHOOK_URL }}
+      DESK_RESET_INPUT: ${{ inputs.reset }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TZ: America/Los_Angeles
       PYTHONUNBUFFERED: "1"
@@ -30,7 +38,7 @@ jobs:
           git show origin/data:desk.db > desk.db
           ls -l desk.db
       - name: Scan loop (~5h40m)
-        run: python3 -u ci_loop.py
+        run: exec python3 -u ci_loop.py     # exec: the job-cancel signal reaches ci_loop, which publishes state before exiting
       - name: Keep-alive note
         if: always()
         run: echo "state commits on the data branch count as repo activity (60-day cron auto-disable)"

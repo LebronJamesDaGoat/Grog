@@ -58,6 +58,8 @@ def connect():
         if col not in have:
             db.execute(f"ALTER TABLE evaluations ADD COLUMN {col} {typ}")
     db.commit()
+    import account          # accounts table, positions.account_id, control requests (lazy import: no cycle)
+    account.migrate(db)
     return db
 
 def now():
@@ -78,7 +80,7 @@ def redact(text):
     if text is None:
         return text
     s = str(text)
-    for envk in ("HELIUS_API_KEY", "ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE"):
+    for envk in ("HELIUS_API_KEY", "ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE", "REVIEW_WEBHOOK_SECRET", "GITHUB_TOKEN"):
         val = os.environ.get(envk) or ""
         if val:
             s = s.replace(val, "[redacted]")

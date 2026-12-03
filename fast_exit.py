@@ -5,7 +5,7 @@ Runs inside ci_loop.py on its own SQLite connection; writes are short, condition
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
 import requests
-import alerts, limiter
+import alerts, limiter, account
 from common import DB_PATH, now
 from scan import CONFIG as C, fnum, QUOTES, UA
 
@@ -89,16 +89,17 @@ def check_once(say=print):
                 db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=MAX(COALESCE(peak_price,0),?),miss_count=0 WHERE id=? AND status='open'",
                            (price, liq, t, price, p["id"]))
                 continue
-            exit_price = price * (1 - C["SLIPPAGE_PCT"] / 100)
+            exit_price, imp = account.exit_fill(price, liq if liq is not None else (p["last_liq"] or p["entry_liq"]), p["qty"])
             pnl = p["qty"] * exit_price - p["size_usd"]
             cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=?,
-                                last_price=?,last_liq=?,last_priced_at=? WHERE id=? AND status='open'""",
-                             (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, price, liq, t, p["id"]))
+                                last_price=?,last_liq=?,last_priced_at=?,exit_impact_pct=? WHERE id=? AND status='open'""",
+                             (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, price, liq, t, imp, p["id"]))
             if cur.rowcount == 1:
                 closed += 1
                 say(f"  FAST CLOSE {p['symbol']:<12} entry {p['entry_price']:.3e} exit {exit_price:.3e}  P&L ${pnl:+.2f} ({pnl/p['size_usd']*100:+.0f}%)  {reason}")
         db.commit()
-        if closed:
+        account.check(db, say)          # drawdown review / bust (bust closes positions itself)
+        if closed or db.execute("SELECT 1 FROM positions p WHERE status='closed' AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SELL') LIMIT 1").fetchone():
             alerts.notify_if_needed(db)
         return len(opens), closed
     finally:

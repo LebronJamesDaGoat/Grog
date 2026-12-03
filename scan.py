@@ -8,16 +8,28 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import connect, now, j, fmt_la, BASE
 from helius_checks import enrich as helius_enrich, key_present as helius_key_present
 from common import redact
-import limiter, alerts
+import limiter, alerts, account
 
 # ----------------------------------------------------------------------------------------------
 # CONFIG - every rule lives here. Edit and re-run; nothing else needs to change.
 # ----------------------------------------------------------------------------------------------
 CONFIG = {
     # --- paper trading ---
-    "POSITION_SIZE_USD": 1000.0,
+    # --- account & sizing (post-mortem Dec 2: $1,000 flat on a $1,000 account wiped it out) ---
+    "START_BALANCE_USD": 1000.0,     # every account starts here; resets start a new account at this balance
+    "RISK_PCT_OF_EQUITY": 2.0,       # each new position = 2% of current equity...
+    "MAX_OPEN_EXPOSURE_PCT": 20.0,   # ...while total open cost basis stays <= 20% of equity
+    "MIN_POSITION_USD": 5.0,         # below this there is nothing to trade: no buy (and cash < this = bust)
+    "DRAWDOWN_REVIEW_FRACTION": 0.5, # equity <= 50% of the account's reference fires one drawdown_review event
     "MAX_NEW_POSITIONS_PER_SCAN": 5,
-    "SLIPPAGE_PCT": 3.0,            # assumed fill haircut on BOTH entry and exit (memecoin spreads are wide)
+    # --- fills: constant-product price impact on the pool + fee/spread, both ways ---
+    "FILL_MODEL": "cpmm",            # "cpmm" (impact = size / (liquidity/2)) or "flat" (SLIPPAGE_PCT)
+    "FEE_PCT": 1.0,                  # LP fee + spread/priority allowance per side, on top of impact
+    "SLIPPAGE_PCT": 3.0,             # flat haircut, used only when FILL_MODEL="flat" or liquidity is unknown
+    # --- stale-data and momentum guards (post-mortem: post-freeze buys + momentum chasers) ---
+    "MAX_SCAN_AGE_AT_ENTRY_SEC": 90, # skip all buys if the scan has run longer than this when it gets to buying
+    "MAX_ENTRY_PRICE_DRIFT_PCT": 3.0,# fresh price fetched just before the fill vs evaluation price; beyond = skip
+    "MAX_VOL5M_TO_LIQ": 0.30,        # 5m volume >= 30% of pool liquidity = momentum chase = skip
     # --- exit rules (checked each scan, so fills happen at the price seen at scan time, not at the trigger) ---
     "TAKE_PROFIT_PCT": 100.0,       # close at >= +100%
     "STOP_LOSS_PCT": -25.0,         # close at <= -25%
@@ -336,6 +348,8 @@ def score_token(m, rc, hz=None):
         flags.append("txns:unknown"); skips.append("txn_data_unknown")
     elif tx1 < C["MIN_TXNS_1H"]:
         skips.append(f"thin_activity(<{C['MIN_TXNS_1H']} txns/1h)")
+    if liq and m.get("vol_5m") is not None and m["vol_5m"] >= C["MAX_VOL5M_TO_LIQ"] * liq:
+        skips.append(f"momentum_chase(5m vol {m['vol_5m'] / liq:.0%} of liq)")
     if ratio is not None and tx1 >= C["MIN_TXNS_1H"]:
         if ratio < C["MIN_BUY_RATIO_1H"]:
             skips.append(f"sell_pressure(buy_ratio {ratio:.2f})"); flags.append("sell_heavy")
@@ -489,10 +503,10 @@ def reprice_and_close(db, scan_id):
             elif liq is not None and liq < C["LIQ_COLLAPSE_USD"]: reason = f"liquidity_collapse(${liq:,.0f})"
             elif (t - p["opened_at"]) / 3600 >= C["MAX_HOLD_HOURS"]: reason = f"max_hold({C['MAX_HOLD_HOURS']:g}h)"
         if reason:
-            exit_price = price * (1 - C["SLIPPAGE_PCT"] / 100)
+            exit_price, imp = account.exit_fill(price, liq if liq is not None else (p["last_liq"] or p["entry_liq"]), p["qty"])
             pnl = p["qty"] * exit_price - p["size_usd"]
-            cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=? WHERE id=? AND status='open'""",
-                       (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, p["id"]))
+            cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=?,exit_impact_pct=? WHERE id=? AND status='open'""",
+                       (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, imp, p["id"]))
             if cur.rowcount != 1:
                 continue      # the fast exit loop already closed it
             closed += 1
@@ -501,13 +515,16 @@ def reprice_and_close(db, scan_id):
     return closed
 
 
-def open_position(db, scan_id, ev, score):
-    price = ev["price"] * (1 + C["SLIPPAGE_PCT"] / 100)
-    size = C["POSITION_SIZE_USD"]
+def open_position(db, scan_id, ev, score, size, spot, liq, fetched_at, account_id):
+    """Paper buy at a fresh spot price with modeled constant-product impact + fee. Returns (fill, impact_pct)."""
+    price, imp = account.entry_fill(spot, liq, size)
     t = now()
-    db.execute("""INSERT INTO positions(mint,symbol,pair,scan_id,score,opened_at,entry_price,size_usd,qty,entry_liq,last_price,last_liq,last_priced_at,peak_price)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-               (ev["mint"], ev["symbol"], ev["pair"], scan_id, score, t, price, size, size / price, ev["liq"], ev["price"], ev["liq"], t, ev["price"]))
+    db.execute("""INSERT INTO positions(mint,symbol,pair,scan_id,score,opened_at,entry_price,size_usd,qty,entry_liq,last_price,last_liq,last_priced_at,peak_price,
+                                        account_id,entry_eval_price,entry_spot_price,price_fetched_at,entry_impact_pct)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (ev["mint"], ev["symbol"], ev["pair"], scan_id, score, t, price, size, size / price, liq, spot, liq, fetched_at, spot,
+                account_id, ev["price"], spot, fetched_at, imp))
+    return price, imp
 
 
 # ----------------------------------------------------------------------------------------------
@@ -534,8 +551,10 @@ def main():
         if limiter.credits_used_today(db) >= limiter.daily_credit_budget():
             print("  Helius daily credit cap already reached; skipping new paper buys; exit checks still run")
 
+        t_discover = now()
         cands = discover()
         print(f"  discovered {len(cands)} candidate tokens")
+        pairs_fetched_at = now()
         pairs = fetch_pairs(cands.keys())
         held = {r["mint"] for r in db.execute("SELECT mint FROM positions")}
         budget = [C["MAX_RUGCHECK_CALLS_PER_SCAN"]]
@@ -549,6 +568,7 @@ def main():
             if m:
                 m["mint"], m["sources"] = mint, sorted(c["sources"])
                 m["liq_src"] = "dexscreener"
+                m["fetched_at"] = pairs_fetched_at if mint in pairs else t_discover
                 if m["liq"] is None and c["gt"] and fnum(c["gt"].get("reserve_in_usd")) is not None:
                     m["liq"], m["liq_src"] = fnum(c["gt"]["reserve_in_usd"]), "geckoterminal"   # DexScreener omits liquidity on pump.fun curve pairs
                 rows.append(m)
@@ -602,8 +622,8 @@ def main():
             ev_id = db.execute("""INSERT INTO evaluations(scan_id,ts,mint,symbol,name,pair,dex,sources,price,liquidity_usd,fdv,mcap,age_min,
                 vol_5m,vol_1h,buys_5m,sells_5m,buys_1h,sells_1h,mint_auth_enabled,freeze_auth_enabled,top10_pct,creator_pct,insider_pct,
                 lp_locked_pct,rc_danger,rc_warn,rc_status,flags,score,decision,reasons,
-                helius_status,helius_top10_pct,helius_creator_pct,early_buy_pct,early_wallets,early_hold_pct,creator_sold_pct)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                helius_status,helius_top10_pct,helius_creator_pct,early_buy_pct,early_wallets,early_hold_pct,creator_sold_pct,price_fetched_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (scan_id, now(), m["mint"], m["symbol"], m["name"], m["pair"], m["dex"], ",".join(m["sources"] + [m["src"]]), m["price"], m["liq"],
                  m["fdv"], m["mcap"], m["age_min"], m["vol_5m"], m["vol_1h"], m["buys_5m"], m["sells_5m"], m["buys_1h"], m["sells_1h"],
                  _auth("mint_auth_enabled"), _auth("freeze_auth_enabled"),
@@ -612,21 +632,53 @@ def main():
                  None if rc is None else ",".join(rc.get("danger") or []), None if rc is None else ",".join(rc.get("warn") or []), rc_status,
                  j(flags), score, decision, "; ".join(skips),
                  hz_status, _h("top10_pct"), _h("creator_pct"), _h("early_buy_pct"), _h("early_wallets"),
-                 _h("early_hold_pct"), _h("creator_sold_alloc_pct") if _h("creator_sold_alloc_pct") is not None else _h("creator_sold_supply_pct"))).lastrowid
+                 _h("early_hold_pct"), _h("creator_sold_alloc_pct") if _h("creator_sold_alloc_pct") is not None else _h("creator_sold_supply_pct"),
+                 m.get("fetched_at"))).lastrowid
             if decision == "pass":
                 passing.append((score, m))
         db.commit()
-        # open top-scoring passers up to the cap; the rest are logged as skipped
+        # open top-scoring passers up to the cap, through the account, stale-data and fresh-price guards
         passing.sort(key=lambda x: (-x[0], -(x[1]["liq"] or 0)))
-        for i, (score, m) in enumerate(passing):
-            if i < C["MAX_NEW_POSITIONS_PER_SCAN"]:
-                open_position(db, scan_id, m, score)
+        acct = account.active(db)
+        def _skip(m, why):
+            db.execute("UPDATE evaluations SET decision='skip',reasons=? WHERE scan_id=? AND mint=?", (why, scan_id, m["mint"]))
+            print(f"  SKIP  {m['symbol']:<12} {why}")
+        if passing:
+            age = now() - t0
+            fresh, fresh_at = {}, now()
+            if age <= C["MAX_SCAN_AGE_AT_ENTRY_SEC"]:
+                fresh = fetch_pairs([m["mint"] for _, m in passing[:C["MAX_NEW_POSITIONS_PER_SCAN"]]])
+                fresh_at = now()
+            for i, (score, m) in enumerate(passing):
+                if i >= C["MAX_NEW_POSITIONS_PER_SCAN"]:
+                    _skip(m, f"scan_position_cap({C['MAX_NEW_POSITIONS_PER_SCAN']})"); continue
+                if not acct:
+                    _skip(m, "no_active_account(awaiting reset)"); continue
+                if age > C["MAX_SCAN_AGE_AT_ENTRY_SEC"]:
+                    _skip(m, f"stale_scan({age}s > {C['MAX_SCAN_AGE_AT_ENTRY_SEC']}s)"); continue
+                fp = fresh.get(m["mint"])
+                spot = fnum(fp.get("priceUsd")) if fp else None
+                fliq = fnum((fp.get("liquidity") or {}).get("usd")) if fp else None
+                if not spot:
+                    _skip(m, "fresh_price_unavailable"); continue
+                drift = (spot / m["price"] - 1) * 100
+                if abs(drift) > C["MAX_ENTRY_PRICE_DRIFT_PCT"]:
+                    _skip(m, f"price_drift({drift:+.1f}% vs eval, fetched {fresh_at - (m.get('fetched_at') or fresh_at)}s apart)"); continue
+                size, why, b = account.size_for(db)
+                if not size:
+                    _skip(m, why); continue
+                fill, imp = open_position(db, scan_id, m, score, size, spot, fliq or m["liq"], fresh_at, acct["account_id"])
                 n_open += 1
-                print(f"  OPEN  {m['symbol']:<12} ${C['POSITION_SIZE_USD']:.0f} @ {m['price']:.3e}  score {score:g}  liq ${m['liq']:,.0f}  https://dexscreener.com/solana/{m['pair']}")
-            else:
-                db.execute("UPDATE evaluations SET decision='skip',reasons=? WHERE scan_id=? AND mint=?",
-                           (f"scan_position_cap({C['MAX_NEW_POSITIONS_PER_SCAN']})", scan_id, m["mint"]))
+                print(f"  OPEN  {m['symbol']:<12} ${size:,.2f} (2% of equity ${b['equity']:,.2f}, open ${b['open_cost']:,.2f}) spot {spot:.3e} fill {fill:.3e} "
+                      f"impact {imp:.2f}% drift {drift:+.1f}% score {score:g} liq ${(fliq or m['liq']):,.0f}  https://dexscreener.com/solana/{m['pair']}")
+                db.commit()
         db.commit()
+        b = account.check(db)
+        if b:
+            print(f"  ACCOUNT #{b['account_id']} equity ${b['equity']:,.2f} (realized ${b['realized']:+,.2f}, open ${b['unrealized']:+,.2f}), "
+                  f"cash ${b['cash']:,.2f}, open cost ${b['open_cost']:,.2f} in {b['n_open']} positions, review armed={b['armed']}")
+        else:
+            print("  ACCOUNT: none active (busted; awaiting reset command); exits only")
     except Exception:
         ERRORS.append(redact(traceback.format_exc()[-1500:]))
         print("ERROR during scan:\n" + ERRORS[-1])

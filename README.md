@@ -65,3 +65,25 @@ nohup python3 -u /workspace/practice-desk/watchdog.py >> /workspace/practice-des
 
 ## GitHub Actions desk (the live one)
 The desk runs in `.github/workflows/desk.yml` (cron every 30 min + manual dispatch, one run at a time, ~5h40m job). `ci_loop.py` runs the discovery scan every 4 min (180 s timeout each) and, in the same process, a fast exit loop (`fast_exit.py`, every ~25 s) that batch-reprices open positions via DexScreener and applies stop/take-profit/liquidity exits and alerts immediately. State (`desk.db`) lives on the single-commit `data` branch (force-pushed every 3 scans, after fast exits, and at job end). Secrets: `HELIUS_API_KEY`, `WEBHOOK_SECRET`, `WEBHOOK_URL`. `sync_from_github.sh` pulls the latest DB to a box for `report.py` / `dashboard_data.py`. A `DISABLED` file on a box stops its local loop/watchdog/scan.
+
+## Accounts, sizing and guards (since Dec 2, 2026 post-mortem)
+- Every paper account starts at **$1,000** (`accounts` table; `positions.account_id`). Equity = start + realized + unrealized (open positions marked at the last price with a modeled exit fill). Cash = equity - open cost basis.
+- Sizing: each buy = **2% of current equity**, total open cost <= **20% of equity**, never more than cash, nothing under $5.
+- Fills: constant-product price impact (size / (liquidity/2)) plus a 1% fee/spread allowance, on entry and exit (`FILL_MODEL`, `FEE_PCT`).
+- Stale-data guard: no buys if the scan has run > 90s by the time it buys; a fresh price is fetched just before each fill and the buy is skipped if it differs > 3% from the evaluation price. Fetch times are stored (`evaluations.price_fetched_at`, `positions.price_fetched_at`).
+- Momentum filter: skip when 5-minute volume >= 30% of pool liquidity. Rug gates unchanged.
+- Drawdown review: when equity <= 50% of the account's `reference_equity`, one `drawdown_review` event is POSTed (deduped per arm cycle in `account_events`); trading continues. It re-arms only on reset or `account.rearm()` after Alex approves changes.
+- Bust: equity <= $0 or cash < $5 -> no new buys, all open positions closed at the current price (modeled fills), account marked `busted`, one `account_bust` event POSTed. The code never resets on its own.
+- Events go to `REVIEW_WEBHOOK_URL` with `Authorization: Bearer $REVIEW_WEBHOOK_SECRET` (Actions secrets), body `{event, account_id, equity, reference_equity, ts, ts_pt}`. Without the secret, events are stored as `no_secret`, retried when it appears, and expire after 6h.
+- A mint is never traded twice across accounts (`positions.mint` is unique).
+
+## Reset command
+Run from the box after the account summary Page is written:
+
+```
+cd /workspace/grog-repo && ./request_reset.sh "account #N summary written"
+```
+
+This commits `control/reset_request.json` (`{"request_id": "reset-<UTC time>", ...}`) to `main` with `gh api`. The running Actions desk polls it every ~60s (and at job start), applies each `request_id` exactly once (`control_requests` table): closes the active or busted account's open positions at current prices (modeled fills; archive closes are not sent as trade alerts), marks it `archived` (or keeps `busted`) with `end_equity`, starts account N+1 at $1,000 with the review armed, and publishes desk.db to the `data` branch. Verify with `/workspace/practice-desk/sync_from_github.sh` then `SELECT * FROM accounts`.
+
+Alternative when no run is active: `gh workflow run desk.yml -R LebronJamesDaGoat/Grog -f reset=true` (applies at that run's start; a queued dispatch can be replaced by a later cron run, so prefer the request file).

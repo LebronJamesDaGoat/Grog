@@ -21,6 +21,7 @@ stop = False
 _pub_lock = threading.Lock()
 FAST_S = float(os.environ.get('DESK_FAST_SEC', 10))
 FAST_TIMES = []
+CONTROL_EVERY = float(os.environ.get('DESK_CONTROL_SEC', 60))
 
 
 def say(m):
@@ -75,6 +76,55 @@ def _publish(reason):
         shutil.rmtree(STATE, ignore_errors=True)
 
 
+_last_control = [0.0]
+
+
+def control_poll(force=False):
+    """Reset command: a request file control/reset_request.json on main ({"request_id": "..."}), or a
+    workflow_dispatch with reset=true. Each request_id is processed exactly once (control_requests table)."""
+    if not force and time.time() - _last_control[0] < CONTROL_EVERY:
+        return
+    _last_control[0] = time.time()
+    reqs = []
+    if os.environ.get("DESK_RESET_INPUT", "").lower() == "true" and os.environ.get("GITHUB_RUN_ID"):
+        reqs.append("dispatch-" + os.environ["GITHUB_RUN_ID"])
+    if REPO and TOKEN:
+        try:
+            import base64, requests
+            r = requests.get(f"https://api.github.com/repos/{REPO}/contents/control/reset_request.json", params={"ref": "main"},
+                             headers={"Authorization": "Bearer " + TOKEN, "Accept": "application/vnd.github+json"}, timeout=15)
+            if r.status_code == 200:
+                body = json.loads(base64.b64decode(r.json()["content"]).decode())
+                rid = str(body.get("request_id") or "").strip()
+                if rid:
+                    reqs.append(rid)
+            elif r.status_code != 404:
+                say(f"control poll HTTP {r.status_code}")
+        except Exception as e:
+            say(f"control poll error: {type(e).__name__}")
+    if not reqs:
+        return
+    from common import connect
+    import account
+    db = connect()
+    try:
+        did = False
+        for rid in reqs:
+            if db.execute("SELECT 1 FROM control_requests WHERE request_id=? AND processed_at IS NOT NULL", (rid,)).fetchone():
+                continue
+            res = account.reset(db, rid, say)
+            if res:
+                did = True
+                b = account.book(db)
+                say(f"ACCOUNT RESET done: archived {res['archived']}; account #{b['account_id']} active, equity ${b['equity']:,.2f}, cash ${b['cash']:,.2f}, review armed={b['armed']}")
+        if did:
+            import alerts
+            alerts.notify_if_needed(db, quiet=True)
+            publish("account reset")
+    finally:
+        db.close()
+
+
 def fast_loop():
     """Every FAST_S seconds: batch-reprice open positions and apply exits (independent of the discovery scan)."""
     import fast_exit
@@ -101,9 +151,12 @@ def fast_loop():
 def main():
     signal.signal(signal.SIGTERM, _sig); signal.signal(signal.SIGINT, _sig)
     t_end = time.time() + MAX_MIN * 60
+    from common import connect
+    _db = connect(); _db.close()                 # schema migration (accounts) before anything trades
+    control_poll(force=True)                     # pending reset request is applied before the first scan
     threading.Thread(target=fast_loop, daemon=True).start()
     n = 0
-    say("secrets present: helius=%s webhook_secret=%s webhook_url=%s" % (bool(os.environ.get("HELIUS_API_KEY")), bool(os.environ.get("ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE")), bool(os.environ.get("DESK_WEBHOOK_URL"))))
+    say("secrets present: helius=%s webhook_secret=%s webhook_url=%s review_secret=%s" % (bool(os.environ.get("HELIUS_API_KEY")), bool(os.environ.get("ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE")), bool(os.environ.get("DESK_WEBHOOK_URL")), bool(os.environ.get("REVIEW_WEBHOOK_SECRET"))))
     say(f"start: interval {INTERVAL:.0f}s, max {MAX_MIN:.0f} min, scan timeout {CONFIG['SCAN_TIMEOUT_SEC']}s")
     try:
         while not stop and time.time() < t_end:
@@ -115,6 +168,7 @@ def main():
                 publish(f"iter {n}")
             wait = INTERVAL - (time.time() - t0)
             while wait > 0 and not stop and time.time() < t_end:
+                control_poll()
                 time.sleep(min(5, wait)); wait = INTERVAL - (time.time() - t0)
     finally:
         import fast_exit

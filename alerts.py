@@ -27,16 +27,12 @@ def dexscreener(pair):
 
 
 def book(db):
-    """Open-position count and all-time practice P&L (closed realized + open marked with exit slippage)."""
-    from scan import CONFIG
-    slip = CONFIG["SLIPPAGE_PCT"] / 100.0
-    openp = db.execute("SELECT * FROM positions WHERE status='open'").fetchall()
-    realized = db.execute("SELECT COALESCE(SUM(pnl_usd),0) FROM positions WHERE status='closed'").fetchone()[0]
-    unreal = 0.0
-    for p in openp:
-        last = p["last_price"] or p["entry_price"]
-        unreal += p["qty"] * last * (1 - slip) - p["size_usd"]
-    return len(openp), round(realized + unreal, 2)
+    """Open-position count and the ACTIVE account's P&L (equity - start; open marked with modeled exit fills)."""
+    import account
+    b = account.book(db)
+    if not b:
+        return 0, 0.0
+    return b["n_open"], round(b["equity"] - b["start"], 2)
 
 
 def trade_payload(row, action):
@@ -101,8 +97,17 @@ def post_batch(trades, open_positions, total_practice_pnl_usd):
     body = {
         "trades": trades,
         "open_positions": open_positions,
-        "total_practice_pnl_usd": total_practice_pnl_usd,
+        "total_practice_pnl_usd": total_practice_pnl_usd,   # P&L of the ACTIVE account since its $1,000 start
     }
+    try:
+        import account
+        from common import connect as _c
+        _db = _c(); b = account.book(_db); _db.close()
+        if b:
+            body.update({"account_id": b["account_id"], "account_equity_usd": round(b["equity"], 2),
+                         "account_start_usd": b["start"], "account_status": b["status"]})
+    except Exception:
+        pass
     try:
         r = requests.post(
             url,
