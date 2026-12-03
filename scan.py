@@ -40,10 +40,10 @@ CONFIG = {
     "LIQ_COLLAPSE_USD": 2000.0,     # close if pool liquidity falls below this (looks like a rug)
     "MAX_MISSES": 3,                # pair unreadable for this many scans in a row -> close at 0 (assume dead)
     # --- candidate filters (cheap, checked before any RugCheck call) ---
-    "MIN_AGE_MIN": 10,              # skip first minutes: data too thin / sniper chaos
+    "MIN_AGE_MIN": 7,               # skip first minutes: data too thin / sniper chaos
     "MAX_AGE_HOURS": 24,
-    "MIN_LIQUIDITY_USD": 10000.0,
-    "MIN_TXNS_1H": 30,
+    "MIN_LIQUIDITY_USD": 7000.0,    # was $10k; loosened Dec 2 evening so more names clear the market gates
+    "MIN_TXNS_1H": 20,              # was 30
     "MIN_BUY_RATIO_1H": 0.40,       # buys/(buys+sells)
     "MAX_BUY_RATIO_1H": 0.85,       # above this = suspicious one-way flow / wash buying
     "MAX_RUGCHECK_CALLS_PER_SCAN": 50,

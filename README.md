@@ -48,7 +48,7 @@ nohup python3 -u /workspace/practice-desk/watchdog.py >> /workspace/practice-des
 `watchdog.py` relaunches the loop if it dies, or if `logs/loop.heartbeat` goes stale while the box itself is still running. It cannot keep the box awake: if the VM is paused, the watchdog is paused too.
 
 ## Rules (all editable in the `CONFIG` dict at the top of `scan.py`)
-- **Filters (skip if failed):** age 10 min-24 h; liquidity >= $10k; >= 30 txns in 1h; 1h buy ratio between 0.40 and 0.85;
+- **Filters (skip if failed):** age 7 min-24 h; liquidity >= $7k; >= 20 txns in 1h; 1h buy ratio between 0.40 and 0.85;
   mint/freeze authority must be disabled; top-10 holders (excluding pool/locker accounts) <= 50% (higher of RugCheck vs Helius when both exist);
   creator holds <= 10%; no RugCheck "danger" risk; holder/authority data from RugCheck or Helius must be available.
   With Helius: skip if non-pool wallets bought > 35% of supply in the first ~32 slots (~13s) after the pool's first tx, if those early wallets still hold > 25%,
