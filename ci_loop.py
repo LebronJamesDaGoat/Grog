@@ -19,7 +19,7 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 stop = False
 _pub_lock = threading.Lock()
-FAST_S = float(os.environ.get('DESK_FAST_SEC', 25))
+FAST_S = float(os.environ.get('DESK_FAST_SEC', 10))
 FAST_TIMES = []
 
 
@@ -82,7 +82,10 @@ def fast_loop():
         t0 = time.time()
         try:
             n, closed = fast_exit.check_once(lambda m: say(m.strip()))
-            FAST_TIMES.append(time.time())
+            now_t = time.time()
+            if FAST_TIMES and now_t - FAST_TIMES[-1] > 20:
+                say(f"FAST GAP: {now_t - FAST_TIMES[-1]:.1f}s since previous check")
+            FAST_TIMES.append(now_t)
             if closed:
                 publish("fast exit")
         except Exception as e:
@@ -109,10 +112,10 @@ def main():
             while wait > 0 and not stop and time.time() < t_end:
                 time.sleep(min(5, wait)); wait = INTERVAL - (time.time() - t0)
     finally:
-        stop_now = True
+        import fast_exit
         if len(FAST_TIMES) > 1:
             d = [b - a for a, b in zip(FAST_TIMES, FAST_TIMES[1:])]
-            say(f"FAST CHECK STATS: {len(FAST_TIMES)} checks, interval mean {sum(d)/len(d):.1f}s min {min(d):.1f}s max {max(d):.1f}s (target {FAST_S:.0f}s)")
+            say(f"FAST CHECK STATS: {len(FAST_TIMES)} checks, interval mean {sum(d)/len(d):.1f}s min {min(d):.1f}s max {max(d):.1f}s (target {FAST_S:.0f}s), gaps>20s: {sum(1 for x in d if x > 20)}, max gap {max(d):.1f}s, {fast_exit.STATS}")
         publish(f"final after {n} scans")
     return 0
 

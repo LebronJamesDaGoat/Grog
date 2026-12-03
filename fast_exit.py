@@ -4,9 +4,57 @@ liquidity / max-hold exits immediately, then posts the alert batch right away.
 Runs inside ci_loop.py on its own SQLite connection; writes are short, conditional (status='open')
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
-import alerts
+import requests
+import alerts, limiter
 from common import DB_PATH, now
-from scan import CONFIG as C, fetch_pairs, fnum
+from scan import CONFIG as C, fnum, QUOTES, UA
+
+_sess = requests.Session()
+_sess.headers.update(UA)
+BACKOFF = (0.4, 0.8, 1.6)          # short retry delays; each attempt still takes a pairs-bucket token (240/min)
+STATS = {"calls": 0, "retries": 0, "fail": 0, "missing_after_retry": 0}
+
+
+def fetch_fast(mints):
+    """Batched DexScreener lookup (<=30 mints/call) with immediate short-backoff retries for
+    failed calls and for mints missing from the response. Returns {mint: best pair}."""
+    best, need = {}, list(mints)
+    for attempt in range(len(BACKOFF) + 1):
+        if not need:
+            break
+        if attempt:
+            STATS["retries"] += 1
+            time.sleep(BACKOFF[attempt - 1])
+        for i in range(0, len(need), 30):
+            chunk = need[i:i + 30]
+            limiter.acquire("api.dexscreener.com#pairs")
+            STATS["calls"] += 1
+            try:
+                r = _sess.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(chunk), timeout=(3, 6))
+                if r.status_code == 429:
+                    limiter.backoff_429(r.headers, attempt, "api.dexscreener.com#pairs")
+                    STATS["fail"] += 1
+                    continue
+                if r.status_code != 200:
+                    STATS["fail"] += 1
+                    continue
+                data = r.json()
+            except Exception:
+                STATS["fail"] += 1
+                continue
+            for p in data or []:
+                try:
+                    m = p["baseToken"]["address"]
+                    if p.get("chainId") != "solana" or m not in chunk or p["quoteToken"]["address"] not in QUOTES:
+                        continue
+                    liq = fnum((p.get("liquidity") or {}).get("usd")) or 0
+                    if m not in best or liq > (fnum((best[m].get("liquidity") or {}).get("usd")) or 0):
+                        best[m] = p
+                except (KeyError, TypeError):
+                    continue
+        need = [m for m in need if m not in best]
+    STATS["missing_after_retry"] += len(need)
+    return best
 
 
 def _db():
@@ -23,7 +71,7 @@ def check_once(say=print):
         db.commit()
         if not opens:
             return 0, 0
-        by_mint = fetch_pairs([p["mint"] for p in opens])      # network, no DB lock held
+        by_mint = fetch_fast([p["mint"] for p in opens])      # network, no DB lock held
         closed, t = 0, now()
         for p in opens:
             pair = by_mint.get(p["mint"])
