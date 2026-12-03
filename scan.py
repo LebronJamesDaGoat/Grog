@@ -348,13 +348,15 @@ def score_token(m, rc, hz=None):
         flags.append("txns:unknown"); skips.append("txn_data_unknown")
     elif tx1 < C["MIN_TXNS_1H"]:
         skips.append(f"thin_activity(<{C['MIN_TXNS_1H']} txns/1h)")
-    if liq and m.get("vol_5m") is not None and m["vol_5m"] >= C["MAX_VOL5M_TO_LIQ"] * liq:
-        skips.append(f"momentum_chase(5m vol {m['vol_5m'] / liq:.0%} of liq)")
     if ratio is not None and tx1 >= C["MIN_TXNS_1H"]:
         if ratio < C["MIN_BUY_RATIO_1H"]:
             skips.append(f"sell_pressure(buy_ratio {ratio:.2f})"); flags.append("sell_heavy")
         elif ratio > C["MAX_BUY_RATIO_1H"]:
             skips.append(f"suspicious_buy_ratio({ratio:.2f})"); flags.append("buy_only_flow")
+    # Momentum is a later filter: only evaluate it when every earlier market gate already passed,
+    # so skip reasons name the first real failure (not "momentum_chase" on a token that is also too new or thin).
+    if not skips and liq and m.get("vol_5m") is not None and m["vol_5m"] >= C["MAX_VOL5M_TO_LIQ"] * liq:
+        skips.append(f"momentum_chase(5m vol {m['vol_5m'] / liq:.0%} of liq)")
 
     # --- points from market data ---
     if liq:
