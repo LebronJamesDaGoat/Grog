@@ -133,6 +133,8 @@ def notify_if_needed(db, quiet=False):
     """If any unalerted opens/closes exist, POST one batch and record results. Retries prior failures."""
     pending = [e for e in pending_events(db) if claim(db, e[0], e[1])]
     if not pending:
+        if not quiet:
+            print("  alerts: nothing to send")
         return None
     n_open, total = book(db)
     trades = [trade_payload(row, action) for _, action, row in pending]

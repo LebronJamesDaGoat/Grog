@@ -103,6 +103,7 @@ def main():
     t_end = time.time() + MAX_MIN * 60
     threading.Thread(target=fast_loop, daemon=True).start()
     n = 0
+    say("secrets present: helius=%s webhook_secret=%s webhook_url=%s" % (bool(os.environ.get("HELIUS_API_KEY")), bool(os.environ.get("ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE")), bool(os.environ.get("DESK_WEBHOOK_URL"))))
     say(f"start: interval {INTERVAL:.0f}s, max {MAX_MIN:.0f} min, scan timeout {CONFIG['SCAN_TIMEOUT_SEC']}s")
     try:
         while not stop and time.time() < t_end:
