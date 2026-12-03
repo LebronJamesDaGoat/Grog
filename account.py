@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS control_requests(
 """
 POS_NEW_COLS = [("account_id", "INTEGER"), ("entry_eval_price", "REAL"), ("entry_spot_price", "REAL"),
                 ("price_fetched_at", "INTEGER"), ("entry_impact_pct", "REAL"), ("exit_impact_pct", "REAL"),
-                ("entry_risk_pct", "REAL")]
+                ("entry_risk_pct", "REAL"), ("pair_dex", "TEXT"), ("pair_created_ms", "INTEGER")]
 ACCT_NEW_COLS = [("size_mode", "TEXT NOT NULL DEFAULT 'full'"),
                  ("size_mode_seq", "INTEGER NOT NULL DEFAULT 0")]
 EVENT_NEW_COLS = [("detail", "TEXT")]

@@ -5,7 +5,7 @@ Also re-checks due entry-confirmation candidates (batched with the same DexScree
 Runs inside ci_loop.py on its own SQLite connection; writes are short, conditional (status='open')
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
-import alerts, limiter, account, pairprice
+import alerts, limiter, account, pairprice, poolmig
 from common import DB_PATH, now
 from scan import CONFIG as C, fnum
 
@@ -44,8 +44,17 @@ def check_once(say=print):
         addrs = [p["pair"] for p in opens if p["pair"]] + [r["pair"] for r in pending if r["pair"]]
         by_pair = fetch_fast_pairs(addrs)      # network, no DB lock held; priced on the stored pair only
         closed, bought, t = 0, 0, now()
+        mig_budget = [int(C.get("MIGRATION_MAX_LOOKUPS_PER_TICK", 3))]
         for p in opens:
             pair = pairprice.pair_for(by_pair, p["pair"], p["mint"])
+            # Stored pair missing or a bonding curve: has the token graduated to a new pool? (healthy AMM pairs never look elsewhere)
+            if poolmig.should_lookup(p, pair, t, mig_budget):
+                mig_budget[0] -= 1
+                new = poolmig.maybe_migrate(db, p, pair, say, t)
+                if new:
+                    p = dict(db.execute("SELECT * FROM positions WHERE id=?", (p["id"],)).fetchone())
+                    pair = new
+                    _LIQ_HIST.pop(p["id"], None)      # liquidity ticks of the old pool are not comparable
             price = fnum(pair.get("priceUsd")) if pair else None
             if not price:
                 continue          # stored pair unreadable: no fallback to another pool; the scan counts misses (miss_count)
@@ -70,8 +79,8 @@ def check_once(say=print):
                 cutoff = t - float(C.get("LIQ_DRAIN_FAST_SEC", 30)) - 5
                 _LIQ_HIST[p["id"]] = [(ts, x) for ts, x in hist if ts >= cutoff]
             if not reason:
-                db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=MAX(COALESCE(peak_price,0),?),miss_count=0 WHERE id=? AND status='open'",
-                           (price, liq, t, price, p["id"]))
+                db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=MAX(COALESCE(peak_price,0),?),miss_count=0,pair_dex=?,pair_created_ms=? WHERE id=? AND status='open'",
+                           (price, liq, t, price, pair.get("dexId"), pair.get("pairCreatedAt"), p["id"]))
                 continue
             exit_price, imp = account.exit_fill(price, liq if liq is not None else (p["last_liq"] or p["entry_liq"]), p["qty"])
             pnl = p["qty"] * exit_price - p["size_usd"]

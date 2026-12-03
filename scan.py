@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import connect, now, j, fmt_la, BASE
 from helius_checks import enrich as helius_enrich, key_present as helius_key_present
 from common import redact
-import limiter, alerts, account, confirm, pairprice
+import limiter, alerts, account, confirm, pairprice, poolmig
 
 # ----------------------------------------------------------------------------------------------
 # CONFIG - every rule lives here. Edit and re-run; nothing else needs to change.
@@ -50,6 +50,9 @@ CONFIG = {
     "STOP_LOSS_PCT": -25.0,         # close at <= -25%
     "MAX_HOLD_HOURS": 6.0,          # close after 6h whatever the price
     "LIQ_COLLAPSE_USD": 2000.0,     # close if pool liquidity falls below this (looks like a rug)
+    "MIGRATION_MIN_LIQ_USD": 1000.0,     # new pool must hold at least this much liquidity to follow a migrating position
+    "MIGRATION_COOLDOWN_SEC": 60,        # per-position gap between token-pairs lookups (missing pair / curve pair only)
+    "MIGRATION_MAX_LOOKUPS_PER_TICK": 3, # cap on migration lookups per fast-loop tick / scan reprice pass
     "MAX_MISSES": 3,                # pair unreadable for this many scans in a row -> close at 0 (assume dead)
     # --- candidate filters (cheap, checked before any RugCheck call) ---
     "MIN_AGE_MIN": 3,               # 4-hour live trial started 10:40 PM PT Dec 2, 2026; was 5, then 7, then 10
@@ -602,8 +605,15 @@ def reprice_and_close(db, scan_id):
         return 0
     by_pair = pairprice.fetch_pairs_by_address([p["pair"] for p in opens if p["pair"]])   # stored pair only, no other-pool fallback
     closed, t = 0, now()
+    mig_budget = [int(C.get("MIGRATION_MAX_LOOKUPS_PER_TICK", 3))]
     for p in opens:
         pair = pairprice.pair_for(by_pair, p["pair"], p["mint"])
+        if poolmig.should_lookup(p, pair, t, mig_budget):          # stored pair missing or a curve: genuine migration?
+            mig_budget[0] -= 1
+            new = poolmig.maybe_migrate(db, p, pair, print, t)
+            if new:
+                p = db.execute("SELECT * FROM positions WHERE id=?", (p["id"],)).fetchone()
+                pair = new
         price = fnum(pair.get("priceUsd")) if pair else None
         liq = fnum((pair.get("liquidity") or {}).get("usd")) if pair else None
         reason = None
@@ -618,8 +628,8 @@ def reprice_and_close(db, scan_id):
                 reason, price = "max_hold(stale price)", p["last_price"] or p["entry_price"]
         else:
             peak = max(p["peak_price"] or 0, price)
-            db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=?,miss_count=0 WHERE id=?",
-                       (price, liq, t, peak, p["id"]))
+            db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=?,miss_count=0,pair_dex=?,pair_created_ms=? WHERE id=?",
+                       (price, liq, t, peak, pair.get("dexId"), pair.get("pairCreatedAt"), p["id"]))
             db.execute("INSERT INTO price_log(position_id,scan_id,ts,price,liquidity_usd) VALUES(?,?,?,?,?)", (p["id"], scan_id, t, price, liq))
             chg = (price / p["entry_price"] - 1) * 100
             if chg >= C["TAKE_PROFIT_PCT"]: reason = f"take_profit({chg:+.0f}%)"
