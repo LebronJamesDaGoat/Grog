@@ -1,6 +1,6 @@
 """Fast exit checker (PAPER TRADING ONLY). Batch-reprices open positions through DexScreener
-tokens/v1/solana (<=30 mints/call, 'pairs' limiter bucket) and applies stop / take-profit /
-liquidity / max-hold exits immediately, then posts the alert batch right away.
+tokens/v1/solana (<=30 mints/call, 'pairs' limiter bucket) and applies stop / take-profit / liquidity-drain / max-hold exits immediately.
+Also re-checks due entry-confirmation candidates (batched with the same DexScreener call).
 Runs inside ci_loop.py on its own SQLite connection; writes are short, conditional (status='open')
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
@@ -63,28 +63,51 @@ def _db():
     return db
 
 
+# Recent (ts, liq) ticks per open position, kept in this process for the 30s drain window.
+_LIQ_HIST = {}
+
+
 def check_once(say=print):
-    """Returns (n_open_checked, n_closed). Never raises for network trouble."""
+    """Returns (n_open_checked, n_closed, n_bought). Never raises for network trouble."""
+    import confirm
     db = _db()
     try:
+        confirm.migrate(db)
+        confirm.expire_stale(db, say=say)
         opens = db.execute("SELECT * FROM positions WHERE status='open'").fetchall()
+        pending = confirm.due(db)
         db.commit()
-        if not opens:
-            return 0, 0
-        by_mint = fetch_fast([p["mint"] for p in opens])      # network, no DB lock held
-        closed, t = 0, now()
+        if not opens and not pending:
+            return 0, 0, 0
+        mints = [p["mint"] for p in opens] + [r["mint"] for r in pending]
+        # de-dupe, preserve order
+        seen, uniq = set(), []
+        for m in mints:
+            if m not in seen:
+                seen.add(m); uniq.append(m)
+        by_mint = fetch_fast(uniq)      # network, no DB lock held
+        closed, bought, t = 0, 0, now()
         for p in opens:
             pair = by_mint.get(p["mint"])
             price = fnum(pair.get("priceUsd")) if pair else None
             if not price:
                 continue                                      # misses are the scan's business
             liq = fnum((pair.get("liquidity") or {}).get("usd"))
-            chg = (price / p["entry_price"] - 1) * 100
+            hist = _LIQ_HIST.setdefault(p["id"], [])
             reason = None
+            drain = confirm.liq_drain_reason(p["entry_liq"], liq, hist, t)
+            chg = (price / p["entry_price"] - 1) * 100
+            # TP first so a winner is not cut by a liq wobble; drain before the price stop so a
+            # rug is labelled liq_drain even if price has also breached the stop on the same tick.
             if chg >= C["TAKE_PROFIT_PCT"]: reason = f"take_profit({chg:+.0f}%)"
+            elif drain: reason = drain
             elif chg <= C["STOP_LOSS_PCT"]: reason = f"stop_loss({chg:+.0f}%)"
             elif liq is not None and liq < C["LIQ_COLLAPSE_USD"]: reason = f"liquidity_collapse(${liq:,.0f})"
             elif (t - p["opened_at"]) / 3600 >= C["MAX_HOLD_HOURS"]: reason = f"max_hold({C['MAX_HOLD_HOURS']:g}h)"
+            if liq is not None:
+                hist.append((t, liq))
+                cutoff = t - float(C.get("LIQ_DRAIN_FAST_SEC", 30)) - 5
+                _LIQ_HIST[p["id"]] = [(ts, x) for ts, x in hist if ts >= cutoff]
             if not reason:
                 db.execute("UPDATE positions SET last_price=?,last_liq=?,last_priced_at=?,peak_price=MAX(COALESCE(peak_price,0),?),miss_count=0 WHERE id=? AND status='open'",
                            (price, liq, t, price, p["id"]))
@@ -96,11 +119,16 @@ def check_once(say=print):
                              (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, price, liq, t, imp, p["id"]))
             if cur.rowcount == 1:
                 closed += 1
+                _LIQ_HIST.pop(p["id"], None)
                 say(f"  FAST CLOSE {p['symbol']:<12} entry {p['entry_price']:.3e} exit {exit_price:.3e}  P&L ${pnl:+.2f} ({pnl/p['size_usd']*100:+.0f}%)  {reason}")
         db.commit()
+        for row in pending:
+            status, _ = confirm.apply_confirm(db, row, by_mint.get(row["mint"]), say)
+            if status == "bought":
+                bought += 1
         account.check(db, say)          # drawdown review / bust (bust closes positions itself)
-        if closed or db.execute("SELECT 1 FROM positions p WHERE status='closed' AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SELL') LIMIT 1").fetchone():
+        if closed or bought or db.execute("SELECT 1 FROM positions p WHERE status='closed' AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SELL') LIMIT 1").fetchone():
             alerts.notify_if_needed(db)
-        return len(opens), closed
+        return len(opens), closed, bought
     finally:
         db.close()

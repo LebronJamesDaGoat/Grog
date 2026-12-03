@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import connect, now, j, fmt_la, BASE
 from helius_checks import enrich as helius_enrich, key_present as helius_key_present
 from common import redact
-import limiter, alerts, account
+import limiter, alerts, account, confirm
 
 # ----------------------------------------------------------------------------------------------
 # CONFIG - every rule lives here. Edit and re-run; nothing else needs to change.
@@ -33,6 +33,17 @@ CONFIG = {
     "MAX_SCAN_AGE_AT_ENTRY_SEC": 90, # skip all buys if the scan has run longer than this when it gets to buying
     "MAX_ENTRY_PRICE_DRIFT_PCT": 3.0,# fresh price fetched just before the fill vs evaluation price; beyond = skip
     "MAX_VOL5M_TO_LIQ": 0.30,        # 5m volume >= 30% of pool liquidity = momentum chase = skip
+    # --- entry confirmation (re-check ~90s later in the fast-exit loop, not on the next 4-min scan) ---
+    "CONFIRM_WAIT_SEC": 90,          # queue a passer, buy only if it still holds up after this wait
+    "CONFIRM_MAX_DOWN_PCT": 10.0,    # skip if price is down this much vs the pass/fresh spot
+    "CONFIRM_MAX_UP_PCT": 25.0,      # skip if it already ran this far (keeps early runners like baton)
+    "CONFIRM_MAX_LIQ_DROP_PCT": 10.0,# skip if pool depth fell this much
+    "CONFIRM_MIN_BUY_RATIO_5M": 0.45,# 5m buy ratio must stay at least this when there are enough 5m txns
+    "CONFIRM_EXPIRE_SEC": 180,       # give up if a due row cannot be priced for this long
+    # --- liquidity-drain exit (fast-exit loop, every ~10s); existing stop/TP/$2k collapse still apply ---
+    "LIQ_DRAIN_FROM_ENTRY_PCT": 25.0,# exit if liq falls this much from entry_liq
+    "LIQ_DRAIN_FAST_PCT": 15.0,      # or this much versus the peak liq seen in the last...
+    "LIQ_DRAIN_FAST_SEC": 30,        # ...this many seconds
     # --- exit rules (checked each scan, so fills happen at the price seen at scan time, not at the trigger) ---
     "TAKE_PROFIT_PCT": 100.0,       # close at >= +100%
     "STOP_LOSS_PCT": -25.0,         # close at <= -25%
@@ -771,13 +782,13 @@ def main():
                 size, why, b = account.size_for(db)
                 if not size:
                     _skip(m, why); continue
-                risk = b.get("risk_pct")
-                fill, imp = open_position(db, scan_id, m, score, size, spot, fliq or m["liq"], fresh_at, acct["account_id"], risk)
+                wait = int(C.get("CONFIRM_WAIT_SEC", 90))
+                pid = confirm.queue(db, scan_id, acct["account_id"], m, score, spot, fliq or m["liq"], fresh_at, wait)
+                if not pid:
+                    _skip(m, "already_traded_or_pending"); continue
+                db.execute("UPDATE evaluations SET decision='queued',reasons=? WHERE scan_id=? AND mint=?",
+                           (f"confirm_wait({wait}s)", scan_id, m["mint"]))
                 n_open += 1
-                print(f"  OPEN  {m['symbol']:<12} ${size:,.2f} ({risk:g}% of equity ${b['equity']:,.2f}, mode={b.get('size_mode')}, "
-                      f"unreal {b['unrealized']:+,.2f} ({b.get('unreal_pct_of_equity', 0):+.1f}%), open ${b['open_cost']:,.2f}) "
-                      f"spot {spot:.3e} fill {fill:.3e} impact {imp:.2f}% drift {drift:+.1f}% score {score:g} "
-                      f"liq ${(fliq or m['liq']):,.0f}  https://dexscreener.com/solana/{m['pair']}")
                 db.commit()
         db.commit()
         b = account.check(db)
@@ -794,7 +805,7 @@ def main():
                    (now(), len(cands), n_eval, n_open, n_closed, j(SRC), "\n".join(ERRORS) or None, scan_id))
         db.commit()
     skipped = n_eval - n_open
-    print(f"[scan {scan_id}] evaluated {n_eval}, opened {n_open}, skipped {skipped}, closed {n_closed}")
+    print(f"[scan {scan_id}] evaluated {n_eval}, queued {n_open}, skipped {skipped}, closed {n_closed}")
     print("  sources: " + ", ".join(f"{k} ok={v['ok']} fail={v['fail']}" for k, v in SRC.items()))
     h_ok = sum(v["ok"] for k, v in SRC.items() if k.startswith("helius:"))
     h_fail = sum(v["fail"] for k, v in SRC.items() if k.startswith("helius:"))

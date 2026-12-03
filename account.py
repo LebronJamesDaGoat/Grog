@@ -39,7 +39,9 @@ def C():
 
 # ---------------------------------------------------------------- schema / migration
 def migrate(db):
+    import confirm
     db.executescript(ACCOUNT_SCHEMA)
+    confirm.migrate(db)
     have = {r[1] for r in db.execute("PRAGMA table_info(positions)")}
     for col, typ in POS_NEW_COLS:
         if col not in have:

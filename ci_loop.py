@@ -131,7 +131,7 @@ def fast_loop():
     while not stop:
         t0 = time.time()
         try:
-            n, closed = fast_exit.check_once(lambda m: say(m.strip()))
+            n, closed, bought = fast_exit.check_once(lambda m: say(m.strip()))
             now_t = time.time()
             if FAST_TIMES and now_t - FAST_TIMES[-1] > 20:
                 say(f"FAST GAP: {now_t - FAST_TIMES[-1]:.1f}s since previous check")
@@ -140,8 +140,8 @@ def fast_loop():
                 import fast_exit as fx
                 d = [b - a for a, b in zip(FAST_TIMES, FAST_TIMES[1:])]
                 say(f"FAST STATS: {len(FAST_TIMES)} checks, interval mean {sum(d)/len(d):.2f}s min {min(d):.2f}s max {max(d):.2f}s, gaps>20s: {sum(1 for x in d if x > 20)}, open={n}, {fx.STATS}")
-            if closed:
-                publish("fast exit")
+            if closed or bought:
+                publish("fast exit" if closed and not bought else ("confirm buy" if bought and not closed else "fast exit"))
         except Exception as e:
             say(f"fast check error: {type(e).__name__}: {str(e)[:200]}")
         while not stop and time.time() - t0 < FAST_S:
