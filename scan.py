@@ -40,10 +40,11 @@ CONFIG = {
     "LIQ_COLLAPSE_USD": 2000.0,     # close if pool liquidity falls below this (looks like a rug)
     "MAX_MISSES": 3,                # pair unreadable for this many scans in a row -> close at 0 (assume dead)
     # --- candidate filters (cheap, checked before any RugCheck call) ---
-    "MIN_AGE_MIN": 7,               # skip first minutes: data too thin / sniper chaos
-    "MAX_AGE_HOURS": 24,
-    "MIN_LIQUIDITY_USD": 7000.0,    # was $10k; loosened Dec 2 evening so more names clear the market gates
-    "MIN_TXNS_1H": 20,              # was 30
+    "MIN_AGE_MIN": 5,               # skip first minutes: data too thin / sniper chaos
+    "MAX_AGE_HOURS": 48,            # was 24h; 24-48h still produced liquid, active names in the Dec 2 replay
+    "MIN_LIQUIDITY_USD": 5000.0,    # was $10k, then $7k
+    "MIN_TXNS_1H": 15,              # was 30, then 20
+    "MAX_LIQ_REFRESH_PER_SCAN": 40, # fresh DexScreener pair reads when the batch/GT liquidity is missing
     "MIN_BUY_RATIO_1H": 0.40,       # buys/(buys+sells)
     "MAX_BUY_RATIO_1H": 0.85,       # above this = suspicious one-way flow / wash buying
     "MAX_RUGCHECK_CALLS_PER_SCAN": 50,
@@ -235,6 +236,92 @@ def metrics_from_gt(a):
         vol_5m=fnum(vol.get("m5")), vol_1h=fnum(vol.get("h1")),
         buys_5m=(tx.get("m5") or {}).get("buys"), sells_5m=(tx.get("m5") or {}).get("sells"),
         buys_1h=(tx.get("h1") or {}).get("buys"), sells_1h=(tx.get("h1") or {}).get("sells"), src="geckoterminal")
+
+
+def _pair_liq(p):
+    return fnum((p.get("liquidity") or {}).get("usd")) if p else None
+
+
+def fetch_dex_pair(pair):
+    """Fresh DexScreener pair read. Returns the pair dict or None."""
+    if not pair:
+        return None
+    d = get_json(f"https://api.dexscreener.com/latest/dex/pairs/solana/{pair}", "dexscreener:pair")
+    if isinstance(d, dict):
+        if isinstance(d.get("pair"), dict):
+            return d["pair"]
+        pairs = d.get("pairs") or []
+        return pairs[0] if pairs else None
+    if isinstance(d, list) and d:
+        return d[0]
+    return None
+
+
+def fetch_token_pairs(mint):
+    """All DexScreener pairs for a mint (used when the known pair still has no depth)."""
+    if not mint:
+        return []
+    d = get_json(f"https://api.dexscreener.com/token-pairs/v1/solana/{mint}", "dexscreener:token-pairs")
+    if isinstance(d, list):
+        rows = d
+    elif isinstance(d, dict):
+        rows = d.get("pairs") or []
+    else:
+        return []
+    out = []
+    for p in rows:
+        if not isinstance(p, dict) or p.get("chainId") != "solana":
+            continue
+        q = (p.get("quoteToken") or {}).get("address")
+        if q and q not in QUOTES:
+            continue
+        out.append(p)
+    return out
+
+
+def _worth_liq_refresh(m):
+    """Spend a pair call only on names that could still clear the other market gates."""
+    if m.get("liq") or m.get("price") is None:
+        return False
+    age = m.get("age_min")
+    if age is not None and (age < C["MIN_AGE_MIN"] or age > C["MAX_AGE_HOURS"] * 60):
+        return False
+    b1, s1 = m.get("buys_1h"), m.get("sells_1h")
+    tx = (b1 or 0) + (s1 or 0)
+    if b1 is not None and tx < C["MIN_TXNS_1H"]:
+        return False
+    return True
+
+
+def fill_missing_liquidity(m):
+    """If batch/GT liquidity is missing or zero, try a fresh DexScreener pair read, then other pools for the mint.
+    Leaves liq unset when depth still cannot be determined (CPMM fills need it). Returns True if filled."""
+    if m.get("liq"):
+        return False
+    p = fetch_dex_pair(m.get("pair"))
+    liq = _pair_liq(p)
+    if liq:
+        m["liq"] = liq
+        m["liq_src"] = "dexscreener:pair"
+        if p.get("pairAddress"):
+            m["pair"] = p["pairAddress"]
+        if p.get("dexId"):
+            m["dex"] = p.get("dexId")
+        return True
+    best, best_liq = None, 0.0
+    for q in fetch_token_pairs(m.get("mint")):
+        qliq = _pair_liq(q) or 0.0
+        if qliq > best_liq:
+            best, best_liq = q, qliq
+    if best and best_liq:
+        m["liq"] = best_liq
+        m["liq_src"] = "dexscreener:token-pairs"
+        if best.get("pairAddress"):
+            m["pair"] = best["pairAddress"]
+        if best.get("dexId"):
+            m["dex"] = best.get("dexId")
+        return True
+    return False
 
 
 # ----------------------------------------------------------------------------------------------
@@ -577,6 +664,18 @@ def main():
                 if m["liq"] is None and c["gt"] and fnum(c["gt"].get("reserve_in_usd")) is not None:
                     m["liq"], m["liq_src"] = fnum(c["gt"]["reserve_in_usd"]), "geckoterminal"   # DexScreener omits liquidity on pump.fun curve pairs
                 rows.append(m)
+        # Fresh DexScreener pair read when the batch/GT liquidity is missing; still skip if depth is unknown
+        n_liq_try = n_liq_fill = 0
+        for m in rows:
+            if m.get("liq") or not _worth_liq_refresh(m):
+                continue
+            if n_liq_try >= int(C.get("MAX_LIQ_REFRESH_PER_SCAN", 40)):
+                break
+            n_liq_try += 1
+            if fill_missing_liquidity(m):
+                n_liq_fill += 1
+        if n_liq_try:
+            print(f"  liquidity refresh: filled {n_liq_fill} of {n_liq_try} missing (DexScreener pair/token-pairs)")
         # check best-looking (most liquid) first so the RugCheck budget goes to likely candidates
         rows.sort(key=lambda m: -(m["liq"] or 0))
         passing = []
