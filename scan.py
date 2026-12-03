@@ -17,8 +17,11 @@ CONFIG = {
     # --- paper trading ---
     # --- account & sizing (post-mortem Dec 2: $1,000 flat on a $1,000 account wiped it out) ---
     "START_BALANCE_USD": 1000.0,     # every account starts here; resets start a new account at this balance
-    "RISK_PCT_OF_EQUITY": 2.0,       # each new position = 2% of current equity...
-    "MAX_OPEN_EXPOSURE_PCT": 20.0,   # ...while total open cost basis stays <= 20% of equity
+    "RISK_PCT_OF_EQUITY": 4.0,       # each new position = 4% of current equity (step-down to 3% when unrealized is weak)
+    "MAX_OPEN_EXPOSURE_PCT": 40.0,   # total open cost basis stays <= 40% of equity
+    "SIZE_STEPDOWN_PCT": 3.0,        # reduced size once aggregate unrealized is at or below the enter threshold
+    "SIZE_STEPDOWN_ENTER_UNREAL_PCT": -5.0,  # enter 3% mode when unrealized <= -5% of current equity
+    "SIZE_STEPDOWN_EXIT_UNREAL_PCT": -2.0,   # revert to 4% only once unrealized recovers above -2% of equity
     "MIN_POSITION_USD": 5.0,         # below this there is nothing to trade: no buy (and cash < this = bust)
     "DRAWDOWN_REVIEW_FRACTION": 0.5, # equity <= 50% of the account's reference fires one drawdown_review event
     "MAX_NEW_POSITIONS_PER_SCAN": 5,
@@ -517,15 +520,15 @@ def reprice_and_close(db, scan_id):
     return closed
 
 
-def open_position(db, scan_id, ev, score, size, spot, liq, fetched_at, account_id):
+def open_position(db, scan_id, ev, score, size, spot, liq, fetched_at, account_id, risk_pct=None):
     """Paper buy at a fresh spot price with modeled constant-product impact + fee. Returns (fill, impact_pct)."""
     price, imp = account.entry_fill(spot, liq, size)
     t = now()
     db.execute("""INSERT INTO positions(mint,symbol,pair,scan_id,score,opened_at,entry_price,size_usd,qty,entry_liq,last_price,last_liq,last_priced_at,peak_price,
-                                        account_id,entry_eval_price,entry_spot_price,price_fetched_at,entry_impact_pct)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                        account_id,entry_eval_price,entry_spot_price,price_fetched_at,entry_impact_pct,entry_risk_pct)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                (ev["mint"], ev["symbol"], ev["pair"], scan_id, score, t, price, size, size / price, liq, spot, liq, fetched_at, spot,
-                account_id, ev["price"], spot, fetched_at, imp))
+                account_id, ev["price"], spot, fetched_at, imp, risk_pct))
     return price, imp
 
 
@@ -669,10 +672,13 @@ def main():
                 size, why, b = account.size_for(db)
                 if not size:
                     _skip(m, why); continue
-                fill, imp = open_position(db, scan_id, m, score, size, spot, fliq or m["liq"], fresh_at, acct["account_id"])
+                risk = b.get("risk_pct")
+                fill, imp = open_position(db, scan_id, m, score, size, spot, fliq or m["liq"], fresh_at, acct["account_id"], risk)
                 n_open += 1
-                print(f"  OPEN  {m['symbol']:<12} ${size:,.2f} (2% of equity ${b['equity']:,.2f}, open ${b['open_cost']:,.2f}) spot {spot:.3e} fill {fill:.3e} "
-                      f"impact {imp:.2f}% drift {drift:+.1f}% score {score:g} liq ${(fliq or m['liq']):,.0f}  https://dexscreener.com/solana/{m['pair']}")
+                print(f"  OPEN  {m['symbol']:<12} ${size:,.2f} ({risk:g}% of equity ${b['equity']:,.2f}, mode={b.get('size_mode')}, "
+                      f"unreal {b['unrealized']:+,.2f} ({b.get('unreal_pct_of_equity', 0):+.1f}%), open ${b['open_cost']:,.2f}) "
+                      f"spot {spot:.3e} fill {fill:.3e} impact {imp:.2f}% drift {drift:+.1f}% score {score:g} "
+                      f"liq ${(fliq or m['liq']):,.0f}  https://dexscreener.com/solana/{m['pair']}")
                 db.commit()
         db.commit()
         b = account.check(db)

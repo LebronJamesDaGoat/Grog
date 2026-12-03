@@ -68,7 +68,8 @@ The desk runs in `.github/workflows/desk.yml` (cron every 30 min + manual dispat
 
 ## Accounts, sizing and guards (since Dec 2, 2026 post-mortem)
 - Every paper account starts at **$1,000** (`accounts` table; `positions.account_id`). Equity = start + realized + unrealized (open positions marked at the last price with a modeled exit fill). Cash = equity - open cost basis.
-- Sizing: each buy = **2% of current equity**, total open cost <= **20% of equity**, never more than cash, nothing under $5.
+- Sizing: each buy = **4% of current equity**, total open cost <= **40% of equity**, never more than cash, nothing under $5.
+  Step-down: before each new buy, aggregate unrealized P&L of the account's open positions (marked at the latest prices the desk has, with modeled exit fills) is compared to current equity. If it is at or below **-5% of equity**, new buys are **3%** of equity. The 3% mode is stored on the account (`accounts.size_mode`, survives job restarts) and stays in force until aggregate unrealized recovers **above -2% of equity**, then sizing returns to 4%. Mode changes are logged in `account_events` as `size_mode_stepdown` / `size_mode_full` (status `logged`, not posted to the review webhook). Each buy log line and `positions.entry_risk_pct` record the size % used.
 - Fills: constant-product price impact (size / (liquidity/2)) plus a 1% fee/spread allowance, on entry and exit (`FILL_MODEL`, `FEE_PCT`).
 - Stale-data guard: no buys if the scan has run > 90s by the time it buys; a fresh price is fetched just before each fill and the buy is skipped if it differs > 3% from the evaluation price. Fetch times are stored (`evaluations.price_fetched_at`, `positions.price_fetched_at`).
 - Momentum filter: skip when 5-minute volume >= 30% of pool liquidity. Rug gates unchanged.

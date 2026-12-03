@@ -14,16 +14,22 @@ ACCOUNT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(
   account_id INTEGER PRIMARY KEY, start_balance REAL NOT NULL, started_at INTEGER, ended_at INTEGER,
   end_equity REAL, status TEXT NOT NULL DEFAULT 'active', reference_equity REAL,
-  review_armed INTEGER NOT NULL DEFAULT 1, arm_seq INTEGER NOT NULL DEFAULT 1, note TEXT);
+  review_armed INTEGER NOT NULL DEFAULT 1, arm_seq INTEGER NOT NULL DEFAULT 1, note TEXT,
+  size_mode TEXT NOT NULL DEFAULT 'full', size_mode_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS account_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, event TEXT NOT NULL, arm_seq INTEGER NOT NULL,
   ts INTEGER, equity REAL, reference_equity REAL, status TEXT, http_status INTEGER, sent_at INTEGER,
+  detail TEXT,
   UNIQUE(account_id, event, arm_seq));
 CREATE TABLE IF NOT EXISTS control_requests(
   request_id TEXT PRIMARY KEY, kind TEXT, received_at INTEGER, processed_at INTEGER, result TEXT);
 """
 POS_NEW_COLS = [("account_id", "INTEGER"), ("entry_eval_price", "REAL"), ("entry_spot_price", "REAL"),
-                ("price_fetched_at", "INTEGER"), ("entry_impact_pct", "REAL"), ("exit_impact_pct", "REAL")]
+                ("price_fetched_at", "INTEGER"), ("entry_impact_pct", "REAL"), ("exit_impact_pct", "REAL"),
+                ("entry_risk_pct", "REAL")]
+ACCT_NEW_COLS = [("size_mode", "TEXT NOT NULL DEFAULT 'full'"),
+                 ("size_mode_seq", "INTEGER NOT NULL DEFAULT 0")]
+EVENT_NEW_COLS = [("detail", "TEXT")]
 
 
 def C():
@@ -41,6 +47,16 @@ def migrate(db):
     have = {r[1] for r in db.execute("PRAGMA table_info(evaluations)")}
     if "price_fetched_at" not in have:
         db.execute("ALTER TABLE evaluations ADD COLUMN price_fetched_at INTEGER")
+    have = {r[1] for r in db.execute("PRAGMA table_info(accounts)")}
+    for col, typ in ACCT_NEW_COLS:
+        if col not in have:
+            db.execute(f"ALTER TABLE accounts ADD COLUMN {col} {typ}")
+    db.execute("UPDATE accounts SET size_mode='full' WHERE size_mode IS NULL OR size_mode=''")
+    db.execute("UPDATE accounts SET size_mode_seq=0 WHERE size_mode_seq IS NULL")
+    have = {r[1] for r in db.execute("PRAGMA table_info(account_events)")}
+    for col, typ in EVENT_NEW_COLS:
+        if col not in have:
+            db.execute(f"ALTER TABLE account_events ADD COLUMN {col} {typ}")
     if db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0:
         first = db.execute("SELECT MIN(opened_at) FROM positions").fetchone()[0] or now()
         # Account #1 predates the account model; it was already far below 50% when the model shipped,
@@ -107,8 +123,69 @@ def book(db, acct=None):
             "reference_equity": acct["reference_equity"] or acct["start_balance"], "armed": acct["review_armed"]}
 
 
-def size_for(db):
-    """Next position size in USD and the reason when it is 0."""
+def _acct_field(acct, key, default=None):
+    try:
+        v = acct[key]
+    except (KeyError, IndexError):
+        return default
+    return default if v is None else v
+
+
+def refresh_size_mode(db, acct=None, b=None, say=print):
+    """Hysteresis on aggregate unrealized P&L (latest marked prices, modeled exit fills).
+
+    Enter 3% (stepdown) when unrealized <= SIZE_STEPDOWN_ENTER_UNREAL_PCT of current equity.
+    Leave stepdown only once unrealized recovers above SIZE_STEPDOWN_EXIT_UNREAL_PCT of equity.
+    Persists accounts.size_mode so the mode survives job restarts. Mode changes are written
+    to account_events with status='logged' (not posted to the review webhook).
+    Returns (mode, risk_pct, book).
+    """
+    c = C()
+    acct = acct or active(db)
+    if not acct:
+        return "full", c["RISK_PCT_OF_EQUITY"], b
+    b = b or book(db, acct)
+    eq = b["equity"]
+    unreal = b["unrealized"]
+    unreal_pct = (unreal / eq * 100.0) if eq else 0.0
+    b["unreal_pct_of_equity"] = unreal_pct
+    mode = _acct_field(acct, "size_mode", "full") or "full"
+    enter = c["SIZE_STEPDOWN_ENTER_UNREAL_PCT"]
+    leave = c["SIZE_STEPDOWN_EXIT_UNREAL_PCT"]
+    new_mode = mode
+    if mode != "stepdown" and unreal_pct <= enter:
+        new_mode = "stepdown"
+    elif mode == "stepdown" and unreal_pct > leave:
+        new_mode = "full"
+    if new_mode != mode:
+        seq = int(_acct_field(acct, "size_mode_seq", 0) or 0) + 1
+        db.execute("UPDATE accounts SET size_mode=?, size_mode_seq=? WHERE account_id=?",
+                   (new_mode, seq, acct["account_id"]))
+        ev = "size_mode_stepdown" if new_mode == "stepdown" else "size_mode_full"
+        risk = c["SIZE_STEPDOWN_PCT"] if new_mode == "stepdown" else c["RISK_PCT_OF_EQUITY"]
+        detail = json.dumps({"from": mode, "to": new_mode, "risk_pct": risk,
+                             "unrealized": round(unreal, 4), "unreal_pct_of_equity": round(unreal_pct, 4),
+                             "open_cost": round(b["open_cost"], 4), "n_open": b["n_open"]})
+        db.execute("""INSERT INTO account_events(account_id,event,arm_seq,ts,equity,reference_equity,status,detail)
+                      VALUES(?,?,?,?,?,?,'logged',?)""",
+                   (acct["account_id"], ev, seq, now(), eq, b.get("reference_equity") or acct["reference_equity"], detail))
+        db.commit()
+        say(f"  SIZE MODE account #{acct['account_id']}: {mode} -> {new_mode} "
+            f"(unrealized ${unreal:+.2f} = {unreal_pct:+.2f}% of equity ${eq:.2f}; new buys {risk:g}%)")
+        mode = new_mode
+    risk_pct = c["SIZE_STEPDOWN_PCT"] if mode == "stepdown" else c["RISK_PCT_OF_EQUITY"]
+    b["size_mode"] = mode
+    b["risk_pct"] = risk_pct
+    return mode, risk_pct, b
+
+
+def size_for(db, say=print):
+    """Next position size in USD and the reason when it is 0.
+
+    Applies the unrealized-P&L step-down (4% -> 3%) before sizing. The book dict
+    includes size_mode, risk_pct, and unreal_pct_of_equity so the buy log can
+    print the size % used.
+    """
     c = C()
     acct = active(db)
     if not acct:
@@ -116,7 +193,8 @@ def size_for(db):
     b = book(db, acct)
     if b["equity"] <= 0:
         return 0.0, "equity<=0", b
-    size = b["equity"] * c["RISK_PCT_OF_EQUITY"] / 100
+    mode, risk_pct, b = refresh_size_mode(db, acct, b, say)
+    size = b["equity"] * risk_pct / 100
     room = b["equity"] * c["MAX_OPEN_EXPOSURE_PCT"] / 100 - b["open_cost"]
     size = min(size, room, b["cash"])
     if size < c["MIN_POSITION_USD"]:
@@ -193,7 +271,8 @@ def flush_events(db, say=print):
     # an event that could not be sent for 6h (e.g. no secret configured) is stale: keep it in the DB, stop retrying
     db.execute("UPDATE account_events SET status='expired_unsent' WHERE status IN ('pending','failed','no_secret') AND ts < ?", (now() - 6 * 3600,))
     db.commit()
-    rows = db.execute("SELECT * FROM account_events WHERE status IN ('pending','failed','no_secret') ORDER BY id").fetchall()
+    rows = db.execute("""SELECT * FROM account_events WHERE status IN ('pending','failed','no_secret')
+                         AND event IN ('drawdown_review','account_bust') ORDER BY id""").fetchall()
     for r in rows:
         if r["status"] == "no_secret" and not os.environ.get("REVIEW_WEBHOOK_SECRET", "").strip():
             continue                                   # nothing changed; do not re-log every 10s
@@ -211,6 +290,7 @@ def check(db, say=print):
         flush_events(db, say)
         return None
     b = book(db, acct)
+    _, _, b = refresh_size_mode(db, acct, b, say)
     aid, ref = acct["account_id"], (acct["reference_equity"] or acct["start_balance"])
     if b["equity"] <= 0 or b["cash"] < c["MIN_POSITION_USD"]:
         say(f"  ACCOUNT BUST #{aid}: equity ${b['equity']:.2f}, cash ${b['cash']:.2f}; closing open positions, no new buys until reset")
