@@ -40,7 +40,7 @@ CONFIG = {
     "LIQ_COLLAPSE_USD": 2000.0,     # close if pool liquidity falls below this (looks like a rug)
     "MAX_MISSES": 3,                # pair unreadable for this many scans in a row -> close at 0 (assume dead)
     # --- candidate filters (cheap, checked before any RugCheck call) ---
-    "MIN_AGE_MIN": 5,               # skip first minutes: data too thin / sniper chaos
+    "MIN_AGE_MIN": 3,               # 4-hour live trial started 10:40 PM PT Dec 2, 2026; was 5, then 7, then 10
     "MAX_AGE_HOURS": 48,            # was 24h; 24-48h still produced liquid, active names in the Dec 2 replay
     "MIN_LIQUIDITY_USD": 5000.0,    # was $10k, then $7k
     "MIN_TXNS_1H": 15,              # was 30, then 20

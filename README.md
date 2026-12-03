@@ -48,7 +48,7 @@ nohup python3 -u /workspace/practice-desk/watchdog.py >> /workspace/practice-des
 `watchdog.py` relaunches the loop if it dies, or if `logs/loop.heartbeat` goes stale while the box itself is still running. It cannot keep the box awake: if the VM is paused, the watchdog is paused too.
 
 ## Rules (all editable in the `CONFIG` dict at the top of `scan.py`)
-- **Filters (skip if failed):** age 5 min-48 h; liquidity >= $5k; >= 15 txns in 1h; 1h buy ratio between 0.40 and 0.85. If the DexScreener batch (or GeckoTerminal) has no pool depth, a fresh DexScreener pair read (and, if needed, other pools for the mint) is used; the token is still skipped when liquidity cannot be determined.
+- **Filters (skip if failed):** age 3 min-48 h; liquidity >= $5k; >= 15 txns in 1h; 1h buy ratio between 0.40 and 0.85. If the DexScreener batch (or GeckoTerminal) has no pool depth, a fresh DexScreener pair read (and, if needed, other pools for the mint) is used; the token is still skipped when liquidity cannot be determined. A 4-hour live trial of the 3-minute minimum age started 10:40 PM PT Dec 2, 2026.
   mint/freeze authority must be disabled; top-10 holders (excluding pool/locker accounts) <= 50% (higher of RugCheck vs Helius when both exist);
   creator holds <= 10%; no RugCheck "danger" risk; holder/authority data from RugCheck or Helius must be available.
   With Helius: skip if non-pool wallets bought > 35% of supply in the first ~32 slots (~13s) after the pool's first tx, if those early wallets still hold > 25%,
