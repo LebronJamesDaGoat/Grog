@@ -1,0 +1,36 @@
+name: practice-desk
+on:
+  schedule:
+    - cron: "7,37 * * * *"     # every 30 min; extra runs just queue (see concurrency)
+  workflow_dispatch:
+concurrency:
+  group: practice-desk
+  cancel-in-progress: false      # never cut a running desk; at most one run waits in the queue
+permissions:
+  contents: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+      ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE: ${{ secrets.WEBHOOK_SECRET }}
+      DESK_WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TZ: America/Los_Angeles
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Pull latest state (data branch)
+        run: |
+          git fetch --depth 1 origin data:refs/remotes/origin/data
+          git show origin/data:desk.db > desk.db
+          ls -l desk.db
+      - name: Scan loop (~5h40m)
+        run: python3 -u ci_loop.py
+      - name: Keep-alive note
+        if: always()
+        run: echo "state commits on the data branch count as repo activity (60-day cron auto-disable)"

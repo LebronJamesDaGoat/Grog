@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""GitHub Actions scan loop (PAPER TRADING ONLY).
+
+Runs scan.py every INTERVAL minutes for up to MAX_MIN minutes, each scan under a
+wall-clock timeout, and publishes desk.db to the single-commit `data` branch
+every few scans and at exit (also on SIGTERM / job cancel).
+"""
+import os, shutil, signal, sqlite3, subprocess, sys, time, json, threading
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import BASE, DB_PATH
+import run_loop
+from scan import CONFIG
+
+INTERVAL = float(os.environ.get("DESK_INTERVAL_MIN", CONFIG.get("LOOP_INTERVAL_MIN", 4))) * 60
+MAX_MIN = float(os.environ.get("DESK_MAX_MIN", 340))
+PUSH_EVERY = int(os.environ.get("DESK_PUSH_EVERY", 3))
+STATE = os.path.join(BASE, "_state")
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+TOKEN = os.environ.get("GITHUB_TOKEN", "")
+stop = False
+_pub_lock = threading.Lock()
+FAST_S = float(os.environ.get('DESK_FAST_SEC', 25))
+FAST_TIMES = []
+
+
+def say(m):
+    print(f"[ci_loop {time.strftime('%H:%M:%S')}] {m}", flush=True)
+
+
+def _sig(*_):
+    global stop
+    stop = True
+    say("signal received; will publish state and exit")
+
+
+def git(*a, check=True):
+    return subprocess.run(["git", "-C", STATE, *a], check=check, capture_output=True, text=True)
+
+
+def publish(reason):
+    with _pub_lock:
+        return _publish(reason)
+
+
+def _publish(reason):
+    """Consistent snapshot of desk.db -> force-pushed single commit on `data`."""
+    if not (REPO and TOKEN):
+        say("no GITHUB_REPOSITORY/TOKEN; skip publish")
+        return False
+    try:
+        shutil.rmtree(STATE, ignore_errors=True)
+        os.makedirs(STATE)
+        src = sqlite3.connect(DB_PATH, timeout=60)
+        dst = sqlite3.connect(os.path.join(STATE, "desk.db"))
+        src.backup(dst); dst.close(); src.close()
+        meta = {"published_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "reason": reason,
+                "run": os.environ.get("GITHUB_RUN_ID"), "paper_trading_only": True}
+        open(os.path.join(STATE, "status.json"), "w").write(json.dumps(meta) + "\n")
+        git("init", "-q", "-b", "data")
+        git("config", "user.name", "practice-desk-bot")
+        git("config", "user.email", "practice-desk-bot@users.noreply.github.com")
+        git("add", "desk.db", "status.json")
+        git("commit", "-q", "-m", f"desk state ({reason}) {meta['published_at']}")
+        url = f"https://x-access-token:{TOKEN}@github.com/{REPO}.git"
+        r = git("push", "-q", "--force", url, "data:data", check=False)
+        if r.returncode != 0:
+            say("push failed: " + (r.stderr or "").replace(TOKEN, "***")[:300])
+            return False
+        say(f"published state ({reason})")
+        return True
+    except Exception as e:
+        say(f"publish error: {str(e).replace(TOKEN, '***')[:300]}")
+        return False
+    finally:
+        shutil.rmtree(STATE, ignore_errors=True)
+
+
+def fast_loop():
+    """Every FAST_S seconds: batch-reprice open positions and apply exits (independent of the discovery scan)."""
+    import fast_exit
+    while not stop:
+        t0 = time.time()
+        try:
+            n, closed = fast_exit.check_once(lambda m: say(m.strip()))
+            FAST_TIMES.append(time.time())
+            if closed:
+                publish("fast exit")
+        except Exception as e:
+            say(f"fast check error: {type(e).__name__}: {str(e)[:200]}")
+        while not stop and time.time() - t0 < FAST_S:
+            time.sleep(0.5)
+
+
+def main():
+    signal.signal(signal.SIGTERM, _sig); signal.signal(signal.SIGINT, _sig)
+    t_end = time.time() + MAX_MIN * 60
+    threading.Thread(target=fast_loop, daemon=True).start()
+    n = 0
+    say(f"start: interval {INTERVAL:.0f}s, max {MAX_MIN:.0f} min, scan timeout {CONFIG['SCAN_TIMEOUT_SEC']}s")
+    try:
+        while not stop and time.time() < t_end:
+            n += 1
+            t0 = time.time()
+            say(f"=== scan iteration {n} ===")
+            run_loop.run_scan(sys.stdout, float(CONFIG["SCAN_TIMEOUT_SEC"]))
+            if n % PUSH_EVERY == 0:
+                publish(f"iter {n}")
+            wait = INTERVAL - (time.time() - t0)
+            while wait > 0 and not stop and time.time() < t_end:
+                time.sleep(min(5, wait)); wait = INTERVAL - (time.time() - t0)
+    finally:
+        stop_now = True
+        if len(FAST_TIMES) > 1:
+            d = [b - a for a, b in zip(FAST_TIMES, FAST_TIMES[1:])]
+            say(f"FAST CHECK STATS: {len(FAST_TIMES)} checks, interval mean {sum(d)/len(d):.1f}s min {min(d):.1f}s max {max(d):.1f}s (target {FAST_S:.0f}s)")
+        publish(f"final after {n} scans")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
