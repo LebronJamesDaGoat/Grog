@@ -131,11 +131,12 @@ def expire_stale(db, t=None, say=print):
 
 
 def apply_confirm(db, row, pair, say=print):
-    """Re-check a due pending row against a DexScreener pair dict. Returns ('bought'|'skipped'|None, size_or_None)."""
+    """Re-check a due pending row against the DexScreener row of its STORED pair (row["pair"]; never another pool
+    of the same mint). Returns ('bought'|'skipped'|None, size_or_None). A missing pair is retried until expiry."""
     from scan import fnum, open_position, C
     import account, alerts
-    if not pair:
-        return None, None  # try again next tick until expire
+    if not pair or (pair.get("pairAddress") and pair.get("pairAddress") != row["pair"]):
+        return None, None  # stored pair unreadable: try again next tick until expire (no other-pool fallback)
     spot = fnum(pair.get("priceUsd"))
     liq = fnum((pair.get("liquidity") or {}).get("usd"))
     tx = (pair.get("txns") or {}).get("m5") or {}

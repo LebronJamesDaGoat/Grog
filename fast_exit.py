@@ -1,60 +1,21 @@
-"""Fast exit checker (PAPER TRADING ONLY). Batch-reprices open positions through DexScreener
-tokens/v1/solana (<=30 mints/call, 'pairs' limiter bucket) and applies stop / take-profit / liquidity-drain / max-hold exits immediately.
-Also re-checks due entry-confirmation candidates (batched with the same DexScreener call).
+"""Fast exit checker (PAPER TRADING ONLY). Batch-reprices open positions on their STORED PAIR ADDRESS through
+DexScreener latest/dex/pairs/solana (<=30 pairs/call, 'pairs' limiter bucket) and applies stop / take-profit /
+liquidity-drain / max-hold exits immediately. There is no fallback to another pool of the same mint.
+Also re-checks due entry-confirmation candidates (batched with the same DexScreener call, on their stored pair).
 Runs inside ci_loop.py on its own SQLite connection; writes are short, conditional (status='open')
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
-import requests
-import alerts, limiter, account
+import alerts, limiter, account, pairprice
 from common import DB_PATH, now
-from scan import CONFIG as C, fnum, QUOTES, UA
+from scan import CONFIG as C, fnum
 
-_sess = requests.Session()
-_sess.headers.update(UA)
-BACKOFF = (0.4, 0.8, 1.6)          # short retry delays; each attempt still takes a pairs-bucket token (240/min)
-STATS = {"calls": 0, "retries": 0, "fail": 0, "missing_after_retry": 0}
+BACKOFF = pairprice.BACKOFF
+STATS = pairprice.STATS            # shared counters: calls / retries / fail / missing_after_retry
 
 
-def fetch_fast(mints):
-    """Batched DexScreener lookup (<=30 mints/call) with immediate short-backoff retries for
-    failed calls and for mints missing from the response. Returns {mint: best pair}."""
-    best, need = {}, list(mints)
-    for attempt in range(len(BACKOFF) + 1):
-        if not need:
-            break
-        if attempt:
-            STATS["retries"] += 1
-            time.sleep(BACKOFF[attempt - 1])
-        for i in range(0, len(need), 30):
-            chunk = need[i:i + 30]
-            limiter.acquire("api.dexscreener.com#pairs")
-            STATS["calls"] += 1
-            try:
-                r = _sess.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(chunk), timeout=(3, 6))
-                if r.status_code == 429:
-                    limiter.backoff_429(r.headers, attempt, "api.dexscreener.com#pairs")
-                    STATS["fail"] += 1
-                    continue
-                if r.status_code != 200:
-                    STATS["fail"] += 1
-                    continue
-                data = r.json()
-            except Exception:
-                STATS["fail"] += 1
-                continue
-            for p in data or []:
-                try:
-                    m = p["baseToken"]["address"]
-                    if p.get("chainId") != "solana" or m not in chunk or p["quoteToken"]["address"] not in QUOTES:
-                        continue
-                    liq = fnum((p.get("liquidity") or {}).get("usd")) or 0
-                    if m not in best or liq > (fnum((best[m].get("liquidity") or {}).get("usd")) or 0):
-                        best[m] = p
-                except (KeyError, TypeError):
-                    continue
-        need = [m for m in need if m not in best]
-    STATS["missing_after_retry"] += len(need)
-    return best
+def fetch_fast_pairs(pairs):
+    """Batched pair-address lookup (<=30/call) with short-backoff retries. Returns {pairAddress: pair dict}."""
+    return pairprice.fetch_pairs_by_address(pairs)
 
 
 def _db():
@@ -65,6 +26,7 @@ def _db():
 
 # Recent (ts, liq) ticks per open position, kept in this process for the 30s drain window.
 _LIQ_HIST = {}
+_PRICED_ONCE = set()     # (position id, pair): log once per process that the position is priced on its stored pair
 
 
 def check_once(say=print):
@@ -79,20 +41,19 @@ def check_once(say=print):
         db.commit()
         if not opens and not pending:
             return 0, 0, 0
-        mints = [p["mint"] for p in opens] + [r["mint"] for r in pending]
-        # de-dupe, preserve order
-        seen, uniq = set(), []
-        for m in mints:
-            if m not in seen:
-                seen.add(m); uniq.append(m)
-        by_mint = fetch_fast(uniq)      # network, no DB lock held
+        addrs = [p["pair"] for p in opens if p["pair"]] + [r["pair"] for r in pending if r["pair"]]
+        by_pair = fetch_fast_pairs(addrs)      # network, no DB lock held; priced on the stored pair only
         closed, bought, t = 0, 0, now()
         for p in opens:
-            pair = by_mint.get(p["mint"])
+            pair = pairprice.pair_for(by_pair, p["pair"], p["mint"])
             price = fnum(pair.get("priceUsd")) if pair else None
             if not price:
-                continue                                      # misses are the scan's business
+                continue          # stored pair unreadable: no fallback to another pool; the scan counts misses (miss_count)
             liq = fnum((pair.get("liquidity") or {}).get("usd"))
+            if (p["id"], p["pair"]) not in _PRICED_ONCE:
+                _PRICED_ONCE.add((p["id"], p["pair"]))
+                say(f"  PRICED {p['symbol']:<12} on stored pair {p['pair']} ({pair.get('dexId')}) price {price:.4e} "
+                    f"liq {('$%.0f' % liq) if liq is not None else 'n/a'} (entry {p['entry_price']:.4e})")
             hist = _LIQ_HIST.setdefault(p["id"], [])
             reason = None
             drain = confirm.liq_drain_reason(p["entry_liq"], liq, hist, t)
@@ -123,7 +84,7 @@ def check_once(say=print):
                 say(f"  FAST CLOSE {p['symbol']:<12} entry {p['entry_price']:.3e} exit {exit_price:.3e}  P&L ${pnl:+.2f} ({pnl/p['size_usd']*100:+.0f}%)  {reason}")
         db.commit()
         for row in pending:
-            status, _ = confirm.apply_confirm(db, row, by_mint.get(row["mint"]), say)
+            status, _ = confirm.apply_confirm(db, row, pairprice.pair_for(by_pair, row["pair"], row["mint"]), say)
             if status == "bought":
                 bought += 1
         account.check(db, say)          # drawdown review / bust (bust closes positions itself)

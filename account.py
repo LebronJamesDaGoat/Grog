@@ -67,6 +67,11 @@ def migrate(db):
                       VALUES(1,1000,?,'active',1000,0,'legacy: $1,000 flat positions before the account model')""", (first,))
     db.execute("UPDATE positions SET account_id=(SELECT MIN(account_id) FROM accounts) WHERE account_id IS NULL")
     db.commit()
+    try:                       # one-time, idempotent wrong-pool restatements (account #2 only; see restate.py)
+        import restate
+        restate.apply(db)
+    except Exception as e:
+        print(f"  restate skipped: {type(e).__name__}: {str(e)[:200]}")
 
 
 def active(db):
@@ -214,13 +219,14 @@ def close_all(db, aid, reason, say=print):
     fresh = {}
     try:
         import fast_exit
-        fresh = fast_exit.fetch_fast([p["mint"] for p in opens])
+        fresh = fast_exit.fetch_fast_pairs([p["pair"] for p in opens if p["pair"]])   # stored pair only
     except Exception as e:
         say(f"  close_all: fresh price fetch failed ({type(e).__name__}); using last prices")
     from scan import fnum
     n, t = 0, now()
     for p in opens:
-        pair = fresh.get(p["mint"])
+        import pairprice
+        pair = pairprice.pair_for(fresh, p["pair"], p["mint"])
         price = fnum(pair.get("priceUsd")) if pair else None
         liq = fnum((pair.get("liquidity") or {}).get("usd")) if pair else None
         src = "fresh"

@@ -237,17 +237,17 @@ class CheckOnce(unittest.TestCase):
             db.close()
 
             pairs = {
-                "rug": {"priceUsd": "0.80", "liquidity": {"usd": 7000}},  # -20% price (not yet stop) but liq -30%
-                "good": {"priceUsd": "1.05", "liquidity": {"usd": 9800},
-                         "txns": {"m5": {"buys": 12, "sells": 5}}, "volume": {"m5": 200}},
+                "pairR": {"pairAddress": "pairR", "baseToken": {"address": "rug"}, "priceUsd": "0.80",
+                          "liquidity": {"usd": 7000}},  # -20% price (not yet stop) but liq -30%
+                "pairG": {"pairAddress": "pairG", "baseToken": {"address": "good"}, "priceUsd": "1.05",
+                          "liquidity": {"usd": 9800},
+                          "txns": {"m5": {"buys": 12, "sells": 5}}, "volume": {"m5": 200}},
             }
 
-            def fake_fetch(mints):
-                return {m: pairs[m] for m in mints if m in pairs}
+            def fake_fetch(addrs):
+                return {a: pairs[a] for a in addrs if a in pairs}
 
-            with patch.object(fast_exit, "DB_PATH", path), patch.object(fast_exit, "fetch_fast", fake_fetch), \
-                 patch.object(account, "DB_PATH", path) if hasattr(account, "DB_PATH") else patch.object(fast_exit, "fetch_fast", fake_fetch):
-                # also patch confirm/scan db path used by check_once via _db()
+            with patch.object(fast_exit, "DB_PATH", path), patch.object(fast_exit, "fetch_fast_pairs", fake_fetch):
                 n, closed, bought = fast_exit.check_once(say=lambda *_: None)
             self.assertEqual(n, 1)
             self.assertEqual(closed, 1)

@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import connect, now, j, fmt_la, BASE
 from helius_checks import enrich as helius_enrich, key_present as helius_key_present
 from common import redact
-import limiter, alerts, account, confirm
+import limiter, alerts, account, confirm, pairprice
 
 # ----------------------------------------------------------------------------------------------
 # CONFIG - every rule lives here. Edit and re-run; nothing else needs to change.
@@ -33,6 +33,7 @@ CONFIG = {
     "MAX_SCAN_AGE_AT_ENTRY_SEC": 90, # skip all buys if the scan has run longer than this when it gets to buying
     "MAX_ENTRY_PRICE_DRIFT_PCT": 3.0,# fresh price fetched just before the fill vs evaluation price; beyond = skip
     "MAX_VOL5M_TO_LIQ": 0.30,        # 5m volume >= 30% of pool liquidity = momentum chase = skip
+    "CHURN_VOL_LIQ_MAX": 5,          # skip when 1h volume > this multiple of pool liquidity (USD); rug research Dec 3 (skip reason churn_vol_liq)
     # --- entry confirmation (re-check ~90s later in the fast-exit loop, not on the next 4-min scan) ---
     "CONFIRM_WAIT_SEC": 90,          # queue a passer, buy only if it still holds up after this wait
     "CONFIRM_MAX_DOWN_PCT": 10.0,    # skip if price is down this much vs the pass/fresh spot
@@ -304,6 +305,28 @@ def _worth_liq_refresh(m):
     return True
 
 
+def _adopt_pair(m, p):
+    """Make DexScreener pair `p` the candidate's pair. If it is a different pool than the one the metrics came from,
+    take price / liquidity / volume / txns from THAT pool (not just its address): mixing a new pair address with the
+    old pool's price is how QRAFT and CAT were bought on a stale bonding-curve quote. Token age (age_min) is kept."""
+    addr = p.get("pairAddress")
+    if not addr:
+        return
+    if addr != m.get("pair"):
+        try:
+            new = metrics_from_dex(p)
+        except (KeyError, TypeError):
+            m["price"] = None          # cannot price this pool: skip rather than keep another pool's price
+            m["pair"] = addr
+            return
+        for k in ("price", "liq", "fdv", "mcap", "vol_5m", "vol_1h", "buys_5m", "sells_5m", "buys_1h", "sells_1h"):
+            m[k] = new[k]
+        m["price_src_pair"] = addr
+    m["pair"] = addr
+    if p.get("dexId"):
+        m["dex"] = p.get("dexId")
+
+
 def fill_missing_liquidity(m):
     """If batch/GT liquidity is missing or zero, try a fresh DexScreener pair read, then other pools for the mint.
     Leaves liq unset when depth still cannot be determined (CPMM fills need it). Returns True if filled."""
@@ -314,10 +337,7 @@ def fill_missing_liquidity(m):
     if liq:
         m["liq"] = liq
         m["liq_src"] = "dexscreener:pair"
-        if p.get("pairAddress"):
-            m["pair"] = p["pairAddress"]
-        if p.get("dexId"):
-            m["dex"] = p.get("dexId")
+        _adopt_pair(m, p)
         return True
     best, best_liq = None, 0.0
     for q in fetch_token_pairs(m.get("mint")):
@@ -327,10 +347,7 @@ def fill_missing_liquidity(m):
     if best and best_liq:
         m["liq"] = best_liq
         m["liq_src"] = "dexscreener:token-pairs"
-        if best.get("pairAddress"):
-            m["pair"] = best["pairAddress"]
-        if best.get("dexId"):
-            m["dex"] = best.get("dexId")
+        _adopt_pair(m, best)
         return True
     return False
 
@@ -456,6 +473,10 @@ def score_token(m, rc, hz=None):
             skips.append(f"suspicious_buy_ratio({ratio:.2f})"); flags.append("buy_only_flow")
     # Momentum is a later filter: only evaluate it when every earlier market gate already passed,
     # so skip reasons name the first real failure (not "momentum_chase" on a token that is also too new or thin).
+    # Churn: 1h volume more than CHURN_VOL_LIQ_MAX x pool liquidity (same pair data as the other gates). Checked before
+    # the momentum gate so the skip is attributed to churn_vol_liq.
+    if not skips and liq and m.get("vol_1h") is not None and m["vol_1h"] > C["CHURN_VOL_LIQ_MAX"] * liq:
+        skips.append(f"churn_vol_liq(1h vol {m['vol_1h'] / liq:.1f}x liq > {C['CHURN_VOL_LIQ_MAX']:g}x)")
     if not skips and liq and m.get("vol_5m") is not None and m["vol_5m"] >= C["MAX_VOL5M_TO_LIQ"] * liq:
         skips.append(f"momentum_chase(5m vol {m['vol_5m'] / liq:.0%} of liq)")
 
@@ -579,10 +600,10 @@ def reprice_and_close(db, scan_id):
     opens = db.execute("SELECT * FROM positions WHERE status='open'").fetchall()
     if not opens:
         return 0
-    by_mint = fetch_pairs([p["mint"] for p in opens])
+    by_pair = pairprice.fetch_pairs_by_address([p["pair"] for p in opens if p["pair"]])   # stored pair only, no other-pool fallback
     closed, t = 0, now()
     for p in opens:
-        pair = by_mint.get(p["mint"])
+        pair = pairprice.pair_for(by_pair, p["pair"], p["mint"])
         price = fnum(pair.get("priceUsd")) if pair else None
         liq = fnum((pair.get("liquidity") or {}).get("usd")) if pair else None
         reason = None
@@ -762,7 +783,7 @@ def main():
             age = now() - t0
             fresh, fresh_at = {}, now()
             if age <= C["MAX_SCAN_AGE_AT_ENTRY_SEC"]:
-                fresh = fetch_pairs([m["mint"] for _, m in passing[:C["MAX_NEW_POSITIONS_PER_SCAN"]]])
+                fresh = pairprice.fetch_pairs_by_address([m["pair"] for _, m in passing[:C["MAX_NEW_POSITIONS_PER_SCAN"]]])
                 fresh_at = now()
             for i, (score, m) in enumerate(passing):
                 if i >= C["MAX_NEW_POSITIONS_PER_SCAN"]:
@@ -771,11 +792,11 @@ def main():
                     _skip(m, "no_active_account(awaiting reset)"); continue
                 if age > C["MAX_SCAN_AGE_AT_ENTRY_SEC"]:
                     _skip(m, f"stale_scan({age}s > {C['MAX_SCAN_AGE_AT_ENTRY_SEC']}s)"); continue
-                fp = fresh.get(m["mint"])
+                fp = pairprice.pair_for(fresh, m["pair"], m["mint"])      # the candidate's own pair, never another pool
                 spot = fnum(fp.get("priceUsd")) if fp else None
                 fliq = fnum((fp.get("liquidity") or {}).get("usd")) if fp else None
                 if not spot:
-                    _skip(m, "fresh_price_unavailable"); continue
+                    _skip(m, "fresh_pair_price_unavailable"); continue
                 drift = (spot / m["price"] - 1) * 100
                 if abs(drift) > C["MAX_ENTRY_PRICE_DRIFT_PCT"]:
                     _skip(m, f"price_drift({drift:+.1f}% vs eval, fetched {fresh_at - (m.get('fetched_at') or fresh_at)}s apart)"); continue
