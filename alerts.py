@@ -35,7 +35,32 @@ def book(db):
     return b["n_open"], round(b["equity"] - b["start"], 2)
 
 
-def trade_payload(row, action):
+def _action_row(db, position_id, action):
+    if db is None:
+        return None
+    try:
+        return db.execute("SELECT * FROM position_actions WHERE position_id=? AND action=? ORDER BY id DESC LIMIT 1",
+                          (position_id, action)).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def trade_payload(row, action, db=None):
+    if action in ("SCALE", "ADD"):          # rescore partial sell / pyramid add (only when RESCORE_ENABLED)
+        a = _action_row(db, row["id"], action)
+        return {
+            "action": "SELL_PARTIAL" if action == "SCALE" else "ADD",
+            "symbol": row["symbol"],
+            "mint": row["mint"],
+            "price": a["price"] if a else None,
+            "size_usd": a["usd"] if a else None,
+            "score": round(a["score"], 1) if a and a["score"] is not None else None,
+            "exit_reason": (a["note"] if a else None),
+            "pnl_pct": None,
+            "pnl_usd": None,
+            "dexscreener_url": dexscreener(row["pair"]),
+            "time_pt": fmt_la(a["ts"]) if a else None,
+        }
     if action == "BUY":
         return {
             "action": "BUY",
@@ -73,6 +98,13 @@ def pending_events(db):
                 db.execute("SELECT event, status, alerted_at FROM trade_alerts WHERE position_id=?", (row["id"],))}
         if "BUY" not in seen or seen.get("BUY") == "failed":
             pending.append((row["id"], "BUY", row))
+        for ev, flag in (("SCALE", "scaled_out"), ("ADD", "added_usd")):
+            try:
+                on = row[flag]
+            except (KeyError, IndexError):
+                on = None
+            if on and (ev not in seen or seen.get(ev) == "failed"):
+                pending.append((row["id"], ev, row))
         if row["status"] == "closed" and ("SELL" not in seen or seen.get("SELL") == "failed"):
             pending.append((row["id"], "SELL", row))
     return pending
@@ -142,7 +174,7 @@ def notify_if_needed(db, quiet=False):
             print("  alerts: nothing to send")
         return None
     n_open, total = book(db)
-    trades = [trade_payload(row, action) for _, action, row in pending]
+    trades = [trade_payload(row, action, db) for _, action, row in pending]
     status = post_batch(trades, n_open, total)
     ok = 200 <= status < 300
     for pid, event, _ in pending:

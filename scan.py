@@ -25,6 +25,10 @@ CONFIG = {
     "MIN_POSITION_USD": 5.0,         # below this there is nothing to trade: no buy (and cash < this = bust)
     "DRAWDOWN_REVIEW_FRACTION": 0.5, # equity <= 50% of the account's reference fires one drawdown_review event
     "MAX_NEW_POSITIONS_PER_SCAN": 5,
+    # --- continuous rescore of OPEN positions (rescore.py). OFF by default; nothing changes until enabled ---
+    "RESCORE_ENABLED": False,        # when True: every ~60s each open position is rescored and its stop/trail/scale/add/exit decided
+    "RESCORE_EVERY_SEC": 60,
+    "RESCORE_FIXED_TP_PCT": None,    # with rescore on, the fixed TAKE_PROFIT_PCT is replaced by this (None = no fixed TP)
     # --- fills: constant-product price impact on the pool + fee/spread, both ways ---
     "FILL_MODEL": "cpmm",            # "cpmm" (impact = size / (liquidity/2)) or "flat" (SLIPPAGE_PCT)
     "FEE_PCT": 1.0,                  # LP fee + spread/priority allowance per side, on top of impact
@@ -672,13 +676,17 @@ def reprice_and_close(db, scan_id):
                        (price, liq, t, peak, pair.get("dexId"), pair.get("pairCreatedAt"), p["id"]))
             db.execute("INSERT INTO price_log(position_id,scan_id,ts,price,liquidity_usd) VALUES(?,?,?,?,?)", (p["id"], scan_id, t, price, liq))
             chg = (price / p["entry_price"] - 1) * 100
-            if chg >= C["TAKE_PROFIT_PCT"]: reason = f"take_profit({chg:+.0f}%)"
+            dyn = C.get("RESCORE_ENABLED")
+            tp_pct = C.get("RESCORE_FIXED_TP_PCT") if dyn else C["TAKE_PROFIT_PCT"]
+            dyn_stop = account._col(p, "mgmt_stop") if dyn else None
+            if tp_pct is not None and chg >= tp_pct: reason = f"take_profit({chg:+.0f}%)"
+            elif dyn_stop and price <= dyn_stop: reason = f"dyn_stop({chg:+.0f}%)"
             elif chg <= C["STOP_LOSS_PCT"]: reason = f"stop_loss({chg:+.0f}%)"
             elif liq is not None and liq < C["LIQ_COLLAPSE_USD"]: reason = f"liquidity_collapse(${liq:,.0f})"
             elif (t - p["opened_at"]) / 3600 >= C["MAX_HOLD_HOURS"]: reason = f"max_hold({C['MAX_HOLD_HOURS']:g}h)"
         if reason:
             exit_price, imp = account.exit_fill(price, liq if liq is not None else (p["last_liq"] or p["entry_liq"]), p["qty"])
-            pnl = p["qty"] * exit_price - p["size_usd"]
+            pnl = p["qty"] * exit_price + account._pp(p) - p["size_usd"]
             cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=?,exit_impact_pct=? WHERE id=? AND status='open'""",
                        (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, imp, p["id"]))
             if cur.rowcount != 1:

@@ -112,8 +112,8 @@ def reason_label(key):
     return clean_text(key.replace("_", " ").strip().capitalize(), 40)
 
 
-def mark_pnl(qty, last_price, size_usd):
-    val = qty * last_price * (1 - SLIP / 100)
+def mark_pnl(qty, last_price, size_usd, banked=0.0):
+    val = qty * last_price * (1 - SLIP / 100) + banked
     pnl = val - size_usd
     pct = pnl / size_usd * 100 if size_usd else 0.0
     return pnl, pct
@@ -143,7 +143,7 @@ def build(db):
     open_rows = []
     for p in openp:
         last = p["last_price"] or p["entry_price"]
-        pnl, pct = mark_pnl(p["qty"], last, p["size_usd"])
+        pnl, pct = mark_pnl(p["qty"], last, p["size_usd"], (p["partial_proceeds_usd"] if "partial_proceeds_usd" in p.keys() else 0) or 0)
         unreal += pnl
         as_of = p["last_priced_at"] or t
         to_stop = pct - STOP

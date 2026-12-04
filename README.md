@@ -59,6 +59,38 @@ nohup python3 -u /workspace/practice-desk/watchdog.py >> /workspace/practice-des
 - **Entries:** 6% of current equity per position (4.5% step-down if aggregate unrealized is weak; see sizing below). Best-scoring passers first, max 5 new per scan, one position per token ever. A passer is not bought immediately: it is queued and re-checked ~90s later in the 10s fast-exit loop (price within -10% / +25% of the pass price, liquidity not down 10%, 5-minute buy ratio still >= 0.45). Failures are skipped as `confirm_failed:<why>`. Fills use the constant-product model plus a 1% fee.
 - **Exits (checked every ~10s in the fast-exit loop, and again on each discovery scan):** +100% take profit, -25% stop, 6h max hold, liquidity < $2k (rug), liquidity drain (pool depth down 25% from entry, or 15% within 30s), or pair unreadable 3 scans in a row (closed at 0). Exits fill at the price seen at check time, with a modeled impact.
 
+## Dynamic position management (rescore) — OFF by default
+
+`rescore.py` re-evaluates every open position about once a minute inside the fast exit loop, using the
+DexScreener pair row that loop already fetches (no extra API calls). The entry score is only a starting prior that
+fades out over the first hour. Each cycle builds a live score (about -100..+100) from:
+
+- 5m and ~15m price change (a 5m jump of 10%+ counts as exhaustion, not strength; spikes faded in the backtest),
+- 5m buy/sell transaction pressure, volume trend (5m vs the 1h average),
+- volatility (range of the last 15 minutes of this process's own price ticks) and drawdown from the position's peak,
+- liquidity change vs entry (weight 0 until it can be backtested).
+
+What the score drives (pure function `rescore.decide`, shared with the backtest):
+
+| Situation | Action |
+|---|---|
+| score <= `RESCORE_EXIT_BELOW` (-40) and the trade is below `RESCORE_EXIT_IF_PNL_BELOW_PCT` (+10%) | sell all (`rescore_exit`) |
+| score <= `RESCORE_TIGHTEN_BELOW` (-25) | pull the stop up under the price (room = max 8%, 3x volatility) |
+| price reaches `RESCORE_TP_PCT` (+100%) and score < `RESCORE_STRONG_ABOVE` (30) | sell all (`rescore_tp`) |
+| price reaches +100% and score >= 30 | sell half, keep a runner with its stop at max(entry +50%, peak -35%) |
+| optional: `RESCORE_ADD_FRAC` > 0 | add once to a winner (+30%, score >= 15, first 2h), sized by the normal sizer and exposure cap |
+| optional: `RESCORE_SPIKE_SELL_FRAC`, `RESCORE_SCALE_AT_PCT`, `RESCORE_TRAIL_ARM_PCT` | sell into spikes / early scale / pre-TP trail (all off; they cut winners in the backtest) |
+
+Stops only move up. The -25% hard stop, liquidity-drain, liquidity-collapse and 6h max-hold rules stay in force.
+Partial sells bank `partial_proceeds_usd` (counted in equity and in the final P&L) and are logged in
+`position_actions`; trade alerts get `SELL_PARTIAL` / `ADD` actions.
+
+Backtest (Dec 4, 2026; 101 closed desk trades, GeckoTerminal 1-minute candles, desk fill model, first 60% by time to
+choose settings, last 40% to test): baseline train -$49 / test -$120 per $40 a trade; rescore train +$137 / test +$76;
+average loser -$6.60 vs -$13.06; max drawdown -$71 vs -$217. Research scripts live in `research/exit_backtest/`.
+
+To turn it on: set `"RESCORE_ENABLED": True` in `CONFIG` (and optionally `"RESCORE_ADD_FRAC": 0.5`).
+
 ## Files
 `scan.py`, `report.py`, `run_loop.py`, `watchdog.py`, `limiter.py`, `alerts.py`, `common.py`, `helius_checks.py`, `desk.db` (tables: scans, evaluations, positions, price_log, rc_cache, helius_cache, helius_credit_log, trade_alerts), `reports/`, `logs/`. Webhook secret: `.webhook_secret` (not logged).
 

@@ -5,7 +5,7 @@ Also re-checks due entry-confirmation candidates (batched with the same DexScree
 Runs inside ci_loop.py on its own SQLite connection; writes are short, conditional (status='open')
 and alerts use an atomic claim, so it cannot clash with the discovery scan."""
 import sqlite3, time
-import alerts, limiter, account, pairprice, poolmig
+import alerts, limiter, account, pairprice, poolmig, rescore
 from common import DB_PATH, now
 from scan import CONFIG as C, fnum
 
@@ -69,8 +69,18 @@ def check_once(say=print):
             chg = (price / p["entry_price"] - 1) * 100
             # TP first so a winner is not cut by a liq wobble; drain before the price stop so a
             # rug is labelled liq_drain even if price has also breached the stop on the same tick.
-            if chg >= C["TAKE_PROFIT_PCT"]: reason = f"take_profit({chg:+.0f}%)"
+            dyn = C.get("RESCORE_ENABLED")
+            tp_pct = C.get("RESCORE_FIXED_TP_PCT") if dyn else C["TAKE_PROFIT_PCT"]
+            dyn_reason = None
+            if dyn:
+                try:
+                    dyn_reason = rescore.manage(db, p, pair, price, liq, t, say)
+                    p = db.execute("SELECT * FROM positions WHERE id=?", (p["id"],)).fetchone()   # qty/stop may have changed
+                except Exception as e:
+                    say(f"  rescore error {p['symbol']}: {type(e).__name__}: {str(e)[:120]}")
+            if tp_pct is not None and chg >= tp_pct: reason = f"take_profit({chg:+.0f}%)"
             elif drain: reason = drain
+            elif dyn_reason: reason = dyn_reason
             elif chg <= C["STOP_LOSS_PCT"]: reason = f"stop_loss({chg:+.0f}%)"
             elif liq is not None and liq < C["LIQ_COLLAPSE_USD"]: reason = f"liquidity_collapse(${liq:,.0f})"
             elif (t - p["opened_at"]) / 3600 >= C["MAX_HOLD_HOURS"]: reason = f"max_hold({C['MAX_HOLD_HOURS']:g}h)"
@@ -83,13 +93,14 @@ def check_once(say=print):
                            (price, liq, t, price, pair.get("dexId"), pair.get("pairCreatedAt"), p["id"]))
                 continue
             exit_price, imp = account.exit_fill(price, liq if liq is not None else (p["last_liq"] or p["entry_liq"]), p["qty"])
-            pnl = p["qty"] * exit_price - p["size_usd"]
+            pnl = p["qty"] * exit_price + account._pp(p) - p["size_usd"]
             cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=?,
                                 last_price=?,last_liq=?,last_priced_at=?,exit_impact_pct=? WHERE id=? AND status='open'""",
                              (t, exit_price, reason, pnl, pnl / p["size_usd"] * 100, price, liq, t, imp, p["id"]))
             if cur.rowcount == 1:
                 closed += 1
                 _LIQ_HIST.pop(p["id"], None)
+                rescore.forget(p["id"])
                 say(f"  FAST CLOSE {p['symbol']:<12} entry {p['entry_price']:.3e} exit {exit_price:.3e}  P&L ${pnl:+.2f} ({pnl/p['size_usd']*100:+.0f}%)  {reason}")
         db.commit()
         for row in pending:

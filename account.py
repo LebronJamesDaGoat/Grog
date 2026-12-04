@@ -37,11 +37,28 @@ def C():
     return CONFIG
 
 
+def _col(p, k, default=None):
+    try:
+        v = p[k]
+    except (KeyError, IndexError):
+        return default
+    return default if v is None else v
+
+
+def _pp(p):
+    """Proceeds already banked by rescore scale-outs on this position (0 when rescore never touched it)."""
+    try:
+        return p["partial_proceeds_usd"] or 0.0
+    except (KeyError, IndexError):
+        return 0.0
+
+
 # ---------------------------------------------------------------- schema / migration
 def migrate(db):
-    import confirm
+    import confirm, rescore
     db.executescript(ACCOUNT_SCHEMA)
     confirm.migrate(db)
+    rescore.migrate(db)
     have = {r[1] for r in db.execute("PRAGMA table_info(positions)")}
     for col, typ in POS_NEW_COLS:
         if col not in have:
@@ -122,7 +139,7 @@ def book(db, acct=None):
     for p in opens:
         last = p["last_price"] or p["entry_price"]
         px, _ = exit_fill(last, p["last_liq"] or p["entry_liq"], p["qty"])
-        unreal += p["qty"] * px - p["size_usd"]
+        unreal += p["qty"] * px + (_pp(p)) - p["size_usd"]
         cost += p["size_usd"]
     eq = acct["start_balance"] + realized + unreal
     return {"account_id": aid, "status": acct["status"], "start": acct["start_balance"], "realized": realized,
@@ -233,7 +250,7 @@ def close_all(db, aid, reason, say=print):
         if not price:
             price, liq, src = (p["last_price"] or p["entry_price"]), (p["last_liq"] or p["entry_liq"]), "last"
         px, imp = exit_fill(price, liq, p["qty"])
-        pnl = p["qty"] * px - p["size_usd"]
+        pnl = p["qty"] * px + _pp(p) - p["size_usd"]
         cur = db.execute("""UPDATE positions SET status='closed',closed_at=?,exit_price=?,exit_reason=?,pnl_usd=?,pnl_pct=?,
                             last_price=?,last_liq=?,last_priced_at=?,exit_impact_pct=? WHERE id=? AND status='open'""",
                          (t, px, f"{reason}({src} price)", pnl, pnl / p["size_usd"] * 100, price, liq, t, imp, p["id"]))
