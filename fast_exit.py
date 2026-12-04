@@ -108,7 +108,16 @@ def check_once(say=print):
             if status == "bought":
                 bought += 1
         account.check(db, say)          # drawdown review / bust (bust closes positions itself)
-        if closed or bought or db.execute("SELECT 1 FROM positions p WHERE status='closed' AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SELL') LIMIT 1").fetchone():
+        mgmt = 0
+        try:
+            if db.execute("""SELECT 1 FROM positions p
+                             WHERE (COALESCE(p.scaled_out,0)!=0 AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SCALE'))
+                                OR (COALESCE(p.added_usd,0)!=0 AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='ADD'))
+                             LIMIT 1""").fetchone():
+                mgmt = 1
+        except sqlite3.Error:
+            pass
+        if closed or bought or mgmt or db.execute("SELECT 1 FROM positions p WHERE status='closed' AND NOT EXISTS (SELECT 1 FROM trade_alerts a WHERE a.position_id=p.id AND a.event='SELL') LIMIT 1").fetchone():
             alerts.notify_if_needed(db)
         return len(opens), closed, bought
     finally:

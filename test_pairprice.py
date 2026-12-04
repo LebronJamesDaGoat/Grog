@@ -97,7 +97,7 @@ class FastExitUsesStoredPair(unittest.TestCase):
         db = sqlite3.connect(self.path); db.row_factory = sqlite3.Row
         p = db.execute("SELECT * FROM positions WHERE symbol='EPEP'").fetchone()
         self.assertEqual(p["status"], "closed")
-        self.assertIn("stop_loss", p["exit_reason"])
+        self.assertTrue("stop_loss" in p["exit_reason"] or "dyn_stop" in p["exit_reason"], p["exit_reason"])
         self.assertAlmostEqual(p["last_price"], 0.5)
 
     def test_missing_stored_pair_does_not_price_off_another_pool(self):

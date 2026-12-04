@@ -25,10 +25,11 @@ CONFIG = {
     "MIN_POSITION_USD": 5.0,         # below this there is nothing to trade: no buy (and cash < this = bust)
     "DRAWDOWN_REVIEW_FRACTION": 0.5, # equity <= 50% of the account's reference fires one drawdown_review event
     "MAX_NEW_POSITIONS_PER_SCAN": 5,
-    # --- continuous rescore of OPEN positions (rescore.py). OFF by default; nothing changes until enabled ---
-    "RESCORE_ENABLED": False,        # when True: every ~60s each open position is rescored and its stop/trail/scale/add/exit decided
+    # --- continuous rescore of OPEN positions (rescore.py). ON as of Dec 4 2026 (Alex: with adding to winners) ---
+    "RESCORE_ENABLED": True,         # every ~60s each open position is rescored and its stop/trail/scale/add/exit decided
     "RESCORE_EVERY_SEC": 60,
     "RESCORE_FIXED_TP_PCT": None,    # with rescore on, the fixed TAKE_PROFIT_PCT is replaced by this (None = no fixed TP)
+    "RESCORE_ADD_FRAC": 0.5,         # add half the original size once to a winner (+30%, score >= 15, first 2h)
     # --- fills: constant-product price impact on the pool + fee/spread, both ways ---
     "FILL_MODEL": "cpmm",            # "cpmm" (impact = size / (liquidity/2)) or "flat" (SLIPPAGE_PCT)
     "FEE_PCT": 1.0,                  # LP fee + spread/priority allowance per side, on top of impact
