@@ -87,6 +87,8 @@ REASON_LABELS = {
     "low_liquidity": "Low liquidity",
     "thin_activity": "Thin activity",
     "liquidity_unknown": "Liquidity unknown",
+    "no_liq_data": "No liquidity data",
+    "bonding_curve": "Bonding curve",
     "no_price_or_liquidity_data": "No price or liquidity",
     "sell_pressure": "Sell pressure",
     "suspicious_buy_ratio": "Suspicious buy ratio",

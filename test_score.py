@@ -61,7 +61,7 @@ class MomentumGate(unittest.TestCase):
         score, flags, skips = scan.score_token(m(vol_5m=2_000), RC, hz)
         self.assertFalse(any(s.startswith("momentum_chase") for s in skips), skips)
         # may still skip on holder data depending on REQUIRE_HOLDER_DATA; market gates must be clean
-        market = {"no_price_data","liquidity_unknown","low_liquidity","age_unknown","too_new","too_old",
+        market = {"no_price_data","liquidity_unknown","no_liq_data","bonding_curve","low_liquidity","age_unknown","too_new","too_old",
                   "txn_data_unknown","thin_activity","sell_pressure","suspicious_buy_ratio","momentum_chase"}
         self.assertFalse({s.split("(")[0] for s in skips} & market, skips)
 

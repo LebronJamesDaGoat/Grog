@@ -183,6 +183,38 @@ class QueueAndApply(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(self.db.execute("SELECT status FROM pending_entries WHERE mint='mint1'").fetchone()[0], "skipped")
 
+    def test_apply_skips_bonding_curve_even_with_liq(self):
+        confirm.queue(self.db, 1, self.aid, self._m(), 100, 0.0001, 10_000, 1, 0, say=lambda *_: None)
+        row = confirm.due(self.db, t=__import__("common").now())[0]
+        pair = {"priceUsd": "0.000105", "liquidity": {"usd": 9800}, "dexId": "pumpfun",
+                "txns": {"m5": {"buys": 12, "sells": 6}}, "volume": {"m5": 200}}
+        status, size = confirm.apply_confirm(self.db, row, pair, say=lambda *_: None)
+        self.assertEqual(status, "skipped")
+        self.assertIsNone(self.db.execute("SELECT 1 FROM positions WHERE mint='mint1'").fetchone())
+        self.assertEqual(self.db.execute("SELECT skip_reason FROM pending_entries WHERE mint='mint1'").fetchone()[0],
+                         "bonding_curve(pumpfun)")
+
+    def test_apply_skips_missing_dex_liquidity(self):
+        confirm.queue(self.db, 1, self.aid, self._m(), 100, 0.0001, 10_000, 1, 0, say=lambda *_: None)
+        row = confirm.due(self.db, t=__import__("common").now())[0]
+        # ABBOTT-like: pumpswap would be allowed, but liquidity.usd is missing (do not fall back to pass_liq)
+        pair = {"priceUsd": "0.000105", "liquidity": None, "dexId": "pumpswap",
+                "txns": {"m5": {"buys": 12, "sells": 6}}, "volume": {"m5": 200}}
+        status, size = confirm.apply_confirm(self.db, row, pair, say=lambda *_: None)
+        self.assertEqual(status, "skipped")
+        self.assertIsNone(self.db.execute("SELECT 1 FROM positions WHERE mint='mint1'").fetchone())
+        self.assertEqual(self.db.execute("SELECT skip_reason FROM pending_entries WHERE mint='mint1'").fetchone()[0],
+                         "no_liq_data")
+
+    def test_apply_buys_pumpswap_with_liq(self):
+        confirm.queue(self.db, 1, self.aid, self._m(), 100, 0.0001, 10_000, 1, 0, say=lambda *_: None)
+        row = confirm.due(self.db, t=__import__("common").now())[0]
+        pair = {"priceUsd": "0.000105", "liquidity": {"usd": 9800}, "dexId": "pumpswap",
+                "txns": {"m5": {"buys": 12, "sells": 6}}, "volume": {"m5": 200}}
+        status, size = confirm.apply_confirm(self.db, row, pair, say=lambda *_: None)
+        self.assertEqual(status, "bought")
+        self.assertTrue(self.db.execute("SELECT 1 FROM positions WHERE mint='mint1'").fetchone())
+
 
 class CheckOnce(unittest.TestCase):
     def setUp(self):

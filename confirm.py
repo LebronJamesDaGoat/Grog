@@ -133,7 +133,7 @@ def expire_stale(db, t=None, say=print):
 def apply_confirm(db, row, pair, say=print):
     """Re-check a due pending row against the DexScreener row of its STORED pair (row["pair"]; never another pool
     of the same mint). Returns ('bought'|'skipped'|None, size_or_None). A missing pair is retried until expiry."""
-    from scan import fnum, open_position, C
+    from scan import fnum, open_position, C, entry_pool_skip
     import account, alerts
     if not pair or (pair.get("pairAddress") and pair.get("pairAddress") != row["pair"]):
         return None, None  # stored pair unreadable: try again next tick until expire (no other-pool fallback)
@@ -143,6 +143,17 @@ def apply_confirm(db, row, pair, say=print):
     vol = (pair.get("volume") or {})
     buys, sells = tx.get("buys"), tx.get("sells")
     vol_5m = fnum(vol.get("m5"))
+    # Last-line defense: never paper-buy a bonding curve or a pair with no DexScreener liquidity.usd,
+    # including anything already queued before this filter landed.
+    pool_why = entry_pool_skip(pair.get("dexId"), liq)
+    if pool_why:
+        db.execute("UPDATE pending_entries SET status='skipped',skip_reason=? WHERE id=? AND status='pending'",
+                   (pool_why, row["id"]))
+        db.execute("UPDATE evaluations SET decision='skip',reasons=? WHERE scan_id=? AND mint=?",
+                   (pool_why, row["scan_id"], row["mint"]))
+        db.commit()
+        say(f"  SKIP  {row['symbol']:<12} {pool_why}")
+        return "skipped", None
     ok, why = confirm_decision(row["pass_price"], row["pass_liq"], row["pass_buys_5m"], row["pass_sells_5m"],
                                spot, liq, buys, sells, vol_5m)
     if not ok:
@@ -163,7 +174,7 @@ def apply_confirm(db, row, pair, say=print):
         say(f"  SKIP  {row['symbol']:<12} {szwhy}")
         return "skipped", None
     ev = {"mint": row["mint"], "symbol": row["symbol"], "pair": row["pair"], "price": row["pass_price"]}
-    fill, imp = open_position(db, row["scan_id"], ev, row["score"], size, spot, liq or row["pass_liq"],
+    fill, imp = open_position(db, row["scan_id"], ev, row["score"], size, spot, liq,
                               now(), row["account_id"], b.get("risk_pct"))
     db.execute("UPDATE pending_entries SET status='bought' WHERE id=? AND status='pending'", (row["id"],))
     db.execute("UPDATE evaluations SET decision='pass',reasons=? WHERE scan_id=? AND mint=?",

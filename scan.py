@@ -435,6 +435,40 @@ def parse_rc(rep, summ):
     }
 
 
+def dexscreener_liq_usd(m):
+    """DexScreener liquidity.usd for the pair we would trade.
+
+    GeckoTerminal reserve_in_usd is not a substitute: DexScreener omits liquidity.usd on
+    pump.fun bonding-curve pairs (see ABBOTT / ALY5v9kit7pvkH6pibm4rQBHA8JRaRaC1MdqSsoJz6Xe),
+    and filling from GT is how those curves previously passed the liquidity gate.
+    """
+    src = m.get("liq_src") or ""
+    if str(src).startswith("geckoterminal"):
+        return None
+    if m.get("src") == "geckoterminal" and not str(src).startswith("dexscreener"):
+        return None
+    return m.get("liq")
+
+
+def entry_pool_skip(dex=None, liq=None):
+    """Refuse a paper buy when the pool is a bonding curve or DexScreener liquidity.usd is missing/0.
+
+    Launch curves (dexId 'pumpfun', and the other names in poolmig.CURVE_DEXES) are skipped;
+    graduated AMMs such as 'pumpswap' / raydium / meteora are not. Following an already-open
+    position to a new pool is unchanged (poolmig). Returns a skip reason or None.
+    """
+    if poolmig.is_curve(dex):
+        return f"bonding_curve({dex})"
+    if not liq:
+        return "no_liq_data"
+    try:
+        if float(liq) <= 0:
+            return "no_liq_data"
+    except (TypeError, ValueError):
+        return "no_liq_data"
+    return None
+
+
 # ----------------------------------------------------------------------------------------------
 # 3. Scoring
 # ----------------------------------------------------------------------------------------------
@@ -455,9 +489,15 @@ def score_token(m, rc, hz=None):
     ratio = (b1 / tx1) if (b1 is not None and tx1) else None
 
     # --- hard gates from market data ---
-    if m["price"] is None or not liq:
-        skips.append("no_price_data" if m["price"] is None else "liquidity_unknown")
-    elif liq < C["MIN_LIQUIDITY_USD"]:
+    # Bonding-curve / missing DexScreener liquidity.usd: never paper-buy (ABBOTT was dexId pumpfun, liq None).
+    if poolmig.is_curve(m.get("dex")):
+        skips.append(f"bonding_curve({m.get('dex')})")
+    dex_liq = dexscreener_liq_usd(m)
+    if m["price"] is None:
+        skips.append("no_price_data")
+    if not dex_liq:
+        skips.append("no_liq_data")
+    elif dex_liq < C["MIN_LIQUIDITY_USD"]:
         skips.append(f"low_liquidity(<${C['MIN_LIQUIDITY_USD']:,.0f})")
     if age is None:
         flags.append("age:unknown"); skips.append("age_unknown")
@@ -701,9 +741,10 @@ def main():
             m = metrics_from_dex(pairs[mint]) if mint in pairs else (metrics_from_gt(c["gt"]) if c["gt"] else None)
             if m:
                 m["mint"], m["sources"] = mint, sorted(c["sources"])
-                m["liq_src"] = "dexscreener"
+                m["liq_src"] = "dexscreener" if mint in pairs else "geckoterminal"
                 m["fetched_at"] = pairs_fetched_at if mint in pairs else t_discover
                 if m["liq"] is None and c["gt"] and fnum(c["gt"].get("reserve_in_usd")) is not None:
+                    # Keep GT reserve for display/sort only; dexscreener_liq_usd() will still treat this as no_liq_data.
                     m["liq"], m["liq_src"] = fnum(c["gt"]["reserve_in_usd"]), "geckoterminal"   # DexScreener omits liquidity on pump.fun curve pairs
                 rows.append(m)
         # Fresh DexScreener pair read when the batch/GT liquidity is missing; still skip if depth is unknown
@@ -807,6 +848,9 @@ def main():
                 fliq = fnum((fp.get("liquidity") or {}).get("usd")) if fp else None
                 if not spot:
                     _skip(m, "fresh_pair_price_unavailable"); continue
+                pool_why = entry_pool_skip(fp.get("dexId") if fp else m.get("dex"), fliq)
+                if pool_why:
+                    _skip(m, pool_why); continue
                 drift = (spot / m["price"] - 1) * 100
                 if abs(drift) > C["MAX_ENTRY_PRICE_DRIFT_PCT"]:
                     _skip(m, f"price_drift({drift:+.1f}% vs eval, fetched {fresh_at - (m.get('fetched_at') or fresh_at)}s apart)"); continue
@@ -814,7 +858,7 @@ def main():
                 if not size:
                     _skip(m, why); continue
                 wait = int(C.get("CONFIRM_WAIT_SEC", 90))
-                pid = confirm.queue(db, scan_id, acct["account_id"], m, score, spot, fliq or m["liq"], fresh_at, wait)
+                pid = confirm.queue(db, scan_id, acct["account_id"], m, score, spot, fliq, fresh_at, wait)
                 if not pid:
                     _skip(m, "already_traded_or_pending"); continue
                 db.execute("UPDATE evaluations SET decision='queued',reasons=? WHERE scan_id=? AND mint=?",
