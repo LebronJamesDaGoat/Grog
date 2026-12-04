@@ -1,20 +1,42 @@
 name: practice-desk
 on:
   schedule:
-    - cron: "7,37 * * * *"     # every 30 min; extra runs just queue (see concurrency)
+    - cron: "*/15 * * * *"     # fallback: every 15 min the guard job starts a desk ONLY if none is running/queued
   workflow_dispatch:
     inputs:
       reset:
         description: "Archive the active paper account and start a new one at $1,000"
         type: boolean
         default: false
-concurrency:
-  group: practice-desk
-  cancel-in-progress: false      # never cut a running desk; at most one run waits in the queue
 permissions:
   contents: write
+  actions: write                 # lets ci_loop dispatch its own successor at the time limit
 jobs:
+  guard:
+    # scheduled runs only: skip when another desk run is active/queued. Dispatches always go.
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      go: ${{ steps.g.outputs.go }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "schedule" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          n=0
+          for s in in_progress queued waiting pending requested; do
+            c=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/desk.yml/runs?status=$s&per_page=50" --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)] | length") || c=0
+            n=$((n + c))
+          done
+          echo "other active/queued desk runs: $n"
+          if [ "$n" -gt 0 ]; then echo "go=false" >> "$GITHUB_OUTPUT"; else echo "go=true" >> "$GITHUB_OUTPUT"; fi
   scan:
+    needs: guard
+    if: needs.guard.outputs.go == 'true'
+    concurrency:
+      group: practice-desk
+      cancel-in-progress: false   # never cut a running desk; a new run waits (queues) until the old job ends
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
@@ -37,7 +59,7 @@ jobs:
           git fetch --depth 1 origin data:refs/remotes/origin/data
           git show origin/data:desk.db > desk.db
           ls -l desk.db
-      - name: Scan loop (~5h40m)
+      - name: Scan loop (~5h35m, then hands off to a fresh run)
         run: exec python3 -u ci_loop.py     # exec: the job-cancel signal reaches ci_loop, which publishes state before exiting
       - name: Keep-alive note
         if: always()

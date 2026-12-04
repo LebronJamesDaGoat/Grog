@@ -12,7 +12,7 @@ import run_loop
 from scan import CONFIG
 
 INTERVAL = float(os.environ.get("DESK_INTERVAL_MIN", CONFIG.get("LOOP_INTERVAL_MIN", 4))) * 60
-MAX_MIN = float(os.environ.get("DESK_MAX_MIN", 340))
+MAX_MIN = float(os.environ.get("DESK_MAX_MIN", 335))   # job timeout is 355 min; 335 + setup leaves ~15 min headroom for final publish + handoff
 PUSH_EVERY = int(os.environ.get("DESK_PUSH_EVERY", 3))
 STATE = os.path.join(BASE, "_state")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
@@ -32,6 +32,47 @@ def _sig(*_):
     global stop
     stop = True
     say("signal received; will publish state and exit")
+
+
+def dispatch_next_run():
+    """Queue the next desk run (workflow_dispatch, NO reset input). The new job waits in the `practice-desk`
+    concurrency group until this job ends, then loads the data branch -> no overlap, no lost state.
+    Returns True on HTTP 204. Never logs the token."""
+    import requests
+    if not (REPO and TOKEN):
+        say("handoff: no GITHUB_REPOSITORY/TOKEN; skip")
+        return False
+    ref = os.environ.get("GITHUB_REF_NAME") or "main"
+    url = f"https://api.github.com/repos/{REPO}/actions/workflows/desk.yml/dispatches"
+    hdr = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    for attempt in range(4):
+        try:
+            r = requests.post(url, headers=hdr, json={"ref": ref}, timeout=20)
+            if r.status_code == 204:
+                say(f"handoff: next desk run dispatched on {ref}")
+                return True
+            say(f"handoff: dispatch HTTP {r.status_code} {r.text[:120]!r}")
+        except Exception as e:
+            say(f"handoff: dispatch error {type(e).__name__}")
+        time.sleep(5 * (attempt + 1))
+    say("handoff: FAILED; the 15-min schedule fallback will restart the desk")
+    return False
+
+
+def publish_final(reason, tries=3):
+    if not (REPO and TOKEN):
+        tries = 1
+    for i in range(tries):
+        if publish(reason):
+            return True
+        say(f"final publish attempt {i+1} failed")
+        time.sleep(5)
+    return False
+
+
+def global_stop():
+    global stop
+    stop = True
 
 
 def git(*a, check=True):
@@ -154,8 +195,9 @@ def main():
     from common import connect
     _db = connect(); _db.close()                 # schema migration (accounts) before anything trades
     control_poll(force=True)                     # pending reset request is applied before the first scan
-    threading.Thread(target=fast_loop, daemon=True).start()
+    ft = threading.Thread(target=fast_loop, daemon=True); ft.start()
     n = 0
+    timed_out = False
     say("secrets present: helius=%s webhook_secret=%s webhook_url=%s review_secret=%s" % (bool(os.environ.get("HELIUS_API_KEY")), bool(os.environ.get("ROUTINE_WEBHOOK_SECRET_F22EAA26F0AE")), bool(os.environ.get("DESK_WEBHOOK_URL")), bool(os.environ.get("REVIEW_WEBHOOK_SECRET"))))
     say(f"start: interval {INTERVAL:.0f}s, max {MAX_MIN:.0f} min, scan timeout {CONFIG['SCAN_TIMEOUT_SEC']}s")
     try:
@@ -170,12 +212,18 @@ def main():
             while wait > 0 and not stop and time.time() < t_end:
                 control_poll()
                 time.sleep(min(5, wait)); wait = INTERVAL - (time.time() - t0)
+        timed_out = (not stop) and time.time() >= t_end        # normal end of run (not a cancel/SIGTERM)
     finally:
+        global_stop()
+        ft.join(timeout=25)                                    # let an in-flight fast tick finish so its trades are in the final snapshot
         import fast_exit
         if len(FAST_TIMES) > 1:
             d = [b - a for a, b in zip(FAST_TIMES, FAST_TIMES[1:])]
             say(f"FAST CHECK STATS: {len(FAST_TIMES)} checks, interval mean {sum(d)/len(d):.1f}s min {min(d):.1f}s max {max(d):.1f}s (target {FAST_S:.0f}s), gaps>20s: {sum(1 for x in d if x > 20)}, max gap {max(d):.1f}s, {fast_exit.STATS}")
-        publish(f"final after {n} scans")
+        publish_final(f"final after {n} scans")
+    if timed_out:
+        say("time limit reached: state published; handing off to a fresh run")
+        dispatch_next_run()
     return 0
 
 
