@@ -17,11 +17,11 @@ CONFIG = {
     # --- paper trading ---
     # --- account & sizing (post-mortem Dec 2: $1,000 flat on a $1,000 account wiped it out) ---
     "START_BALANCE_USD": 1000.0,     # every account starts here; resets start a new account at this balance
-    "RISK_PCT_OF_EQUITY": 4.0,       # each new position = 4% of current equity (step-down to 3% when unrealized is weak)
-    "MAX_OPEN_EXPOSURE_PCT": 40.0,   # total open cost basis stays <= 40% of equity
-    "SIZE_STEPDOWN_PCT": 3.0,        # reduced size once aggregate unrealized is at or below the enter threshold
-    "SIZE_STEPDOWN_ENTER_UNREAL_PCT": -5.0,  # enter 3% mode when unrealized <= -5% of current equity
-    "SIZE_STEPDOWN_EXIT_UNREAL_PCT": -2.0,   # revert to 4% only once unrealized recovers above -2% of equity
+    "RISK_PCT_OF_EQUITY": 6.0,       # each new position = 6% of current equity (step-down to 4.5% when unrealized is weak)
+    "MAX_OPEN_EXPOSURE_PCT": 50.0,   # total open cost basis stays <= 50% of equity (~8 slots at 6%)
+    "SIZE_STEPDOWN_PCT": 4.5,        # reduced size once aggregate unrealized is at or below the enter threshold
+    "SIZE_STEPDOWN_ENTER_UNREAL_PCT": -5.0,  # enter 4.5% mode when unrealized <= -5% of current equity
+    "SIZE_STEPDOWN_EXIT_UNREAL_PCT": -2.0,   # revert to 6% only once unrealized recovers above -2% of equity
     "MIN_POSITION_USD": 5.0,         # below this there is nothing to trade: no buy (and cash < this = bust)
     "DRAWDOWN_REVIEW_FRACTION": 0.5, # equity <= 50% of the account's reference fires one drawdown_review event
     "MAX_NEW_POSITIONS_PER_SCAN": 5,

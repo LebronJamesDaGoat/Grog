@@ -115,8 +115,8 @@ class QueueAndApply(unittest.TestCase):
         scan.CONFIG["FILL_MODEL"] = "flat"
         scan.CONFIG["SLIPPAGE_PCT"] = 0.0
         scan.CONFIG["FEE_PCT"] = 0.0
-        scan.CONFIG["RISK_PCT_OF_EQUITY"] = 4.0
-        scan.CONFIG["MAX_OPEN_EXPOSURE_PCT"] = 40.0
+        scan.CONFIG["RISK_PCT_OF_EQUITY"] = 6.0
+        scan.CONFIG["MAX_OPEN_EXPOSURE_PCT"] = 50.0
         scan.CONFIG["CONFIRM_WAIT_SEC"] = 90
         scan.CONFIG["CONFIRM_EXPIRE_SEC"] = 180
         self.db = fresh_db()
@@ -153,7 +153,7 @@ class QueueAndApply(unittest.TestCase):
                 "txns": {"m5": {"buys": 12, "sells": 6}}, "volume": {"m5": 200}}
         status, size = confirm.apply_confirm(self.db, row, pair, say=lambda *_: None)
         self.assertEqual(status, "bought")
-        self.assertAlmostEqual(size, 40.0)
+        self.assertAlmostEqual(size, 60.0)
         pos = self.db.execute("SELECT * FROM positions WHERE mint='mint1'").fetchone()
         self.assertEqual(pos["status"], "open")
         self.assertEqual(self.db.execute("SELECT status FROM pending_entries WHERE mint='mint1'").fetchone()[0], "bought")

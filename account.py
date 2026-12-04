@@ -141,7 +141,7 @@ def _acct_field(acct, key, default=None):
 def refresh_size_mode(db, acct=None, b=None, say=print):
     """Hysteresis on aggregate unrealized P&L (latest marked prices, modeled exit fills).
 
-    Enter 3% (stepdown) when unrealized <= SIZE_STEPDOWN_ENTER_UNREAL_PCT of current equity.
+    Enter 4.5% (stepdown) when unrealized <= SIZE_STEPDOWN_ENTER_UNREAL_PCT of current equity.
     Leave stepdown only once unrealized recovers above SIZE_STEPDOWN_EXIT_UNREAL_PCT of equity.
     Persists accounts.size_mode so the mode survives job restarts. Mode changes are written
     to account_events with status='logged' (not posted to the review webhook).
@@ -189,7 +189,7 @@ def refresh_size_mode(db, acct=None, b=None, say=print):
 def size_for(db, say=print):
     """Next position size in USD and the reason when it is 0.
 
-    Applies the unrealized-P&L step-down (4% -> 3%) before sizing. The book dict
+    Applies the unrealized-P&L step-down (6% -> 4.5%) before sizing. The book dict
     includes size_mode, risk_pct, and unreal_pct_of_equity so the buy log can
     print the size % used.
     """
